@@ -14,11 +14,13 @@ import uuid
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from .db import db_transaction, get_connection
 from .models import JobKind, JobLane, JobResponse
 from ..domain import utc_now
+from ..runtime.run_management import run_deletion_started
 
 
 _WITH_PROGRESS = """SELECT jobs.*, (
@@ -69,6 +71,7 @@ class JobManager:
         job_id: str | None = None,
         *,
         connection: sqlite3.Connection | None = None,
+        trace_dir: Path | None = None,
     ) -> JobResponse:
         operation_id = payload.get("operation_id") if kind in ("course_reply", "course_close") else None
         jid = job_id or (f"job-operation-{operation_id}" if operation_id else f"job-{uuid.uuid4().hex[:12]}")
@@ -76,6 +79,10 @@ class JobManager:
         conn = connection or get_connection(self.db_path)
         try:
             with (closing(conn.cursor()) if connection else db_transaction(conn)) as cur:
+                if kind == "simulation" and trace_dir is not None:
+                    target = payload.get("resume_run_id") or run_id or payload.get("run_id")
+                    if isinstance(target, str) and run_deletion_started(trace_dir, target):
+                        raise ValueError("Run deletion has started; this run cannot be queued")
                 cur.execute(
                     """INSERT INTO jobs
                     (job_id, kind, lane, status, payload_json, attempt, max_attempts,

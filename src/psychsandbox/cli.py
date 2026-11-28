@@ -462,13 +462,15 @@ def _clean_tests(args: argparse.Namespace, root: Path) -> int:
 def _runs(args: argparse.Namespace, root: Path) -> int:
     if args.runs_command == "clean-tests":
         return _clean_tests(args, root)
+    from .workbench.db import get_db_path
+
     config = default_config(root)
     database_path = config.database_path
     trace_dir = config.trace_dir
     if database_path is None or trace_dir is None:
         raise RuntimeError("运行时路径未解析")
-    manager = RunManager(database_path, trace_dir)
     try:
+        manager = RunManager(database_path, trace_dir, workbench_database=root / get_db_path())
         if args.runs_command == "list":
             print(json.dumps(manager.list_runs(), ensure_ascii=False, indent=2))
             return 0

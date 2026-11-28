@@ -7,6 +7,7 @@ import sqlite3
 from contextlib import contextmanager
 
 import pytest
+from fastapi.testclient import TestClient
 
 from psychsandbox import cli
 from psychsandbox.artifacts import create_artifact_dir, exclusive_run_dir, write_json
@@ -14,6 +15,10 @@ from psychsandbox.domain import SandboxConfig
 from psychsandbox.runtime import SQLiteStore
 from psychsandbox.runtime import run_management
 from psychsandbox.runtime.run_management import RunManager, available_run_dir
+from psychsandbox.workbench.api import create_app
+from psychsandbox.workbench.db import init_db
+from psychsandbox.workbench.events import EventHub
+from psychsandbox.workbench.job_manager import JobManager
 
 
 TARGET = "run-0123456789ab"
@@ -87,6 +92,100 @@ def test_delete_removes_only_target_files_and_all_related_records(managed):
     for table in ("cases", "skills", "skill_versions"):
         assert store.connection.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 1
     assert manager.delete(TARGET) == result
+
+
+def test_delete_cleans_only_linked_workbench_jobs_and_events(managed, tmp_path):
+    manager, _, target, _ = managed
+    wb = tmp_path / "workbench.sqlite3"
+    init_db(wb)
+    jobs, events = JobManager(wb), EventHub(wb)
+    keep = jobs.enqueue_job("simulation", "long", {"case_id": "shared-case"}, run_id=KEEP)
+    original = jobs.enqueue_job("simulation", "long", {"case_id": "shared-case"}, run_id=TARGET)
+    resume = jobs.enqueue_job("simulation", "long", {"case_id": "shared-case", "resume_run_id": TARGET})
+    for job in (keep, original, resume):
+        enqueued = events.emit("jobs", "job_enqueued", {"job_id": job.job_id})
+        events.emit(f"job:{job.job_id}", "simulation_status", {"job_id": job.job_id})
+        with sqlite3.connect(wb) as db:
+            db.execute("INSERT INTO job_skill_snapshots VALUES (?, '[]')", (job.job_id,))
+    manager = RunManager(manager.database, manager.artifacts, workbench_database=wb)
+
+    preview = manager.preview_delete(TARGET)
+    assert preview["case_id"] == "shared-case"
+    assert preview["workbench_records"] == {"jobs": 2, "events": 4, "job_skill_snapshots": 2}
+    assert jobs.get_job(original.job_id)
+    assert manager.delete(TARGET)["status"] == "completed"
+    assert not target.exists()
+    assert jobs.get_job(keep.job_id)
+    assert events.get_events(f"job:{keep.job_id}")
+    for job in (original, resume):
+        assert jobs.get_job(job.job_id) is None
+        assert not events.get_events(f"job:{job.job_id}")
+        assert events.emit(f"job:{job.job_id}", "job_failed", {}) is None
+    with sqlite3.connect(wb) as db:
+        assert db.execute("SELECT job_id FROM job_skill_snapshots").fetchall() == [(keep.job_id,)]
+    assert all(n == 0 for n in manager.preview_delete(TARGET)["workbench_records"].values())
+    assert [e.payload["job_id"] for e in events.get_events("jobs") if e.type == "job_enqueued"] == [keep.job_id]
+    assert events.emit("jobs", "job_enqueued", {"job_id": keep.job_id}).seq > enqueued.seq
+    with pytest.raises(ValueError, match="cannot be queued"):
+        jobs.enqueue_job(
+            "simulation", "long", {"case_id": "shared-case", "resume_run_id": TARGET},
+            trace_dir=manager.artifacts,
+        )
+    assert manager.delete(TARGET)["status"] == "completed"
+
+
+def test_running_workbench_job_blocks_deletion_even_before_run_binding(managed, tmp_path):
+    manager, _, target, _ = managed
+    wb = tmp_path / "workbench.sqlite3"
+    init_db(wb)
+    jobs = JobManager(wb)
+    resume = jobs.enqueue_job("simulation", "long", {"case_id": "shared-case", "resume_run_id": TARGET})
+    assert jobs.claim_job("long", "worker").job_id == resume.job_id
+    manager = RunManager(manager.database, manager.artifacts, workbench_database=wb)
+
+    with pytest.raises(RuntimeError, match="running workbench job"):
+        manager.delete(TARGET)
+    assert target.exists()
+    assert manager.preview_delete(TARGET)["deletion_status"] is None
+    assert jobs.get_job(resume.job_id).status == "running"
+
+
+def test_workbench_cleanup_previews_and_deletes_runs_through_the_api(managed, tmp_path):
+    manager, store, target, keep = managed
+    another = "run-111111111111"
+    add_run(store, manager.artifacts, another, directory=False)
+    with store.connection:
+        store.connection.execute("UPDATE experiment_runs SET case_id = 'other-case' WHERE run_id = ?", (KEEP,))
+    store.start_run("legacy-run", "shared-case", "cbt", "test", 42, {})
+    wb = tmp_path / "workbench.sqlite3"
+    app = create_app(db_path=str(wb), sim_db_path=manager.database, trace_dir=manager.artifacts)
+    jobs = JobManager(wb)
+    target_job = jobs.enqueue_job("simulation", "long", {"case_id": "shared-case"}, run_id=TARGET)
+    keep_job = jobs.enqueue_job("simulation", "long", {"case_id": "other-case"}, run_id=KEEP)
+    events = EventHub(wb)
+    events.emit(f"job:{target_job.job_id}", "simulation_progress", {})
+
+    with TestClient(app) as client:
+        preview = client.get("/api/run-cleanup")
+        assert preview.status_code == 200
+        assert {row["run_id"]: row["case_id"] for row in preview.json()} == {
+            TARGET: "shared-case", another: "shared-case", KEEP: "other-case",
+        }
+        assert target.exists() and jobs.get_job(target_job.job_id)
+        endpoint = f"/api/runs/{TARGET}"
+        assert client.delete(endpoint, headers={"Origin": "https://untrusted.example"}).status_code == 403
+        with exclusive_run_dir(target):
+            assert client.delete(endpoint).status_code == 409
+        assert target.exists() and jobs.get_job(target_job.job_id)
+        assert client.delete(endpoint).json() == {"run_id": TARGET}
+        assert client.delete(f"/api/runs/{another}").status_code == 200
+        assert [row["run_id"] for row in client.get("/api/run-cleanup").json()] == [KEEP]
+        assert {row["run_id"] for row in client.get("/api/runs").json()} == {KEEP, "legacy-run"}
+
+    assert not target.exists()
+    assert jobs.get_job(target_job.job_id) is None
+    assert not events.get_events(f"job:{target_job.job_id}")
+    assert keep.exists() and jobs.get_job(keep_job.job_id)
 
 
 def test_delete_database_only_run_after_manual_directory_removal(managed):

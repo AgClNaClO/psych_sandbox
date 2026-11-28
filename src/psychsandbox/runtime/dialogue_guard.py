@@ -70,18 +70,6 @@ class DialogueLoopGuard:
     IDLE_MIN_SIMPLE_RESPONSES = 2
     IDLE_MIN_WITHDRAWALS = 2
 
-    IDLE_REPAIR = (
-        "我注意到我们可能停在原地：你的回应越来越简短，而我也没有带来新的方向。"
-        "先不追问刚才那件事。你更想换一个更具体、更安全的话题，"
-        "还是由你挑一个此刻最不费力的角度开始？"
-        "如果暂时不想选，我们也可以慢下来，先说说此刻身体或情绪上最明显的感觉。"
-    )
-    IDLE_HANDOVER = (
-        "看起来重复提问没有帮上忙，这部分方向先交回给你："
-        "你可以告诉我从哪里继续，也可以说今天到这里。"
-        "如果你愿意，我只做一件事——陪你把刚才那句话说得更完整一点。"
-    )
-
     def inspect(self, dialogue: list[dict]) -> BoundarySignal:
         if not dialogue or dialogue[-1].get("role") != "client":
             return BoundarySignal(detected=False)
@@ -176,21 +164,6 @@ class DialogueLoopGuard:
             observed_client_turns=len(window),
             reasons=tuple(reasons),
             evidence=tuple(evidence),
-        )
-
-    @classmethod
-    def counselor_idle_response(cls, *, repeated: bool = False) -> str:
-        """Answer an idle signal by handing the direction back, not by probing."""
-        return cls.IDLE_HANDOVER if repeated else cls.IDLE_REPAIR
-
-    @classmethod
-    def has_idle_repair(cls, dialogue: list[dict]) -> bool:
-        """Return True when an idle repair was already sent in this session."""
-        known = {_normalize(cls.IDLE_REPAIR), _normalize(cls.IDLE_HANDOVER)}
-        return any(
-            message.get("role") == "counselor"
-            and _normalize(str(message.get("content", ""))) in known
-            for message in dialogue
         )
 
     @staticmethod

@@ -9,7 +9,8 @@ from psychsandbox.domain import (
     ClientBehaviorType,
     ClientState,
     ClientTurnSignal,
-    CounselorAction,
+    CounselorActorOutput,
+    CounselorPlanning,
     DisclosureItem,
     RiskAssessment,
     RiskLevel,
@@ -248,51 +249,58 @@ def test_idling_requires_enough_observed_client_turns():
     assert not signal.detected
 
 
-def test_idle_client_gets_a_direction_change_not_another_probe(sample_case):
-    history = [
-        _counselor("我们谈谈这周的情况。"),
-        _client("我不知道。"),
-        _counselor("那睡眠呢？"),
-        _client("没什么。"),
-        _counselor("上周有没有变化？"),
-    ]
-    result = asyncio.run(
-        CounselorAgent(DeterministicGateway()).respond(
-            memory=_memory_for(sample_case),
-            plan=sample_case.global_plan[0],
-            dialogue=[*history, _client("我不知道。")],
-            risk=RiskAssessment(level=RiskLevel.LOW),
-            counselor_turn_count=3,
-            recent_signals=[
-                ClientTurnSignal(behavior=ClientBehaviorType.SIMPLE_RESPONSE)
-            ] * 2,
-        )
-    )
-    assert result.response == DialogueLoopGuard.IDLE_REPAIR
-    assert "空转" in result.decision.assessment
-    assert IDLE_REASON_WITHDRAWAL in result.decision.state_observation
-    assert result.decision.selected_atomic_skill_ids == []
-    assert result.planning.action is CounselorAction.RESPOND_WITHOUT_SKILL
+def test_persisting_idle_signal_leaves_each_reply_to_the_counselor(sample_case, monkeypatch):
+    gateway = DeterministicGateway()
+    complete = gateway.complete_structured
+    calls = []
+    replies = {
+        "没什么。": "我们可以先慢下来，按你的节奏聊。",
+        "我想说说肩膀发紧。": "我听到了，肩膀发紧。我们可以先留意这份感觉。",
+        "再说也说不出来了。": "我们就先停在这里，你可以休息一下。",
+    }
 
+    async def respond_to_latest(**kwargs):
+        payload = kwargs["input_payload"]
+        latest = payload["dialogue"][-1]["content"]
+        calls.append((kwargs["output_schema"], latest, payload.get("dialogue_stalled")))
+        assert "空转" in kwargs["system_prompt"]
+        result = await complete(**kwargs)
+        if isinstance(result, CounselorActorOutput):
+            result.response = replies[latest]
+        return result
 
-def test_repeated_idle_repair_hands_the_direction_back(sample_case):
+    monkeypatch.setattr(gateway, "complete_structured", respond_to_latest)
+    agent = CounselorAgent(gateway)
     history = [
-        _counselor("我们谈谈这周的情况。"),
+        _counselor("最近有什么想聊的？"),
         _client("我不知道。"),
-        _counselor(DialogueLoopGuard.IDLE_REPAIR),
-        _client("没什么。"),
-        _counselor("上周有没有变化？"),
+        _counselor("这一周有什么变化？"),
+        _client("没什么特别的。"),
+        _counselor("有哪一天感觉不一样吗？"),
     ]
-    result = asyncio.run(
-        CounselorAgent(DeterministicGateway()).respond(
-            memory=_memory_for(sample_case),
-            plan=sample_case.global_plan[0],
-            dialogue=[*history, _client("我不知道。")],
-            risk=RiskAssessment(level=RiskLevel.LOW),
-            counselor_turn_count=4,
-        )
-    )
-    assert result.response == DialogueLoopGuard.IDLE_HANDOVER
+
+    async def run_turns():
+        for turn_count, latest in enumerate(replies, start=3):
+            history.append(_client(latest))
+            result = await agent.respond(
+                memory=_memory_for(sample_case),
+                plan=sample_case.global_plan[0],
+                dialogue=history,
+                risk=RiskAssessment(level=RiskLevel.LOW),
+                counselor_turn_count=turn_count,
+                recent_signals=[
+                    ClientTurnSignal(behavior=ClientBehaviorType.SIMPLE_RESPONSE)
+                ] * 2,
+            )
+            assert result.response == replies[latest]
+            history.append(_counselor(result.response))
+
+    asyncio.run(run_turns())
+    assert calls == [
+        (schema, latest, True)
+        for latest in replies
+        for schema in (CounselorPlanning, CounselorActorOutput)
+    ]
 
 
 def test_semantic_topic_matcher_recovers_variants_the_tag_matcher_misses(sample_case):

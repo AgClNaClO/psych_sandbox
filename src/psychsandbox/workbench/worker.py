@@ -164,10 +164,11 @@ class WorkbenchWorker:
                 retryable=job.kind == "simulation" and not isinstance(exc, (ValueError, KeyError)),
             ):
                 current = self.job_manager.get_job(job.job_id)
-                self.event_hub.emit(
-                    f"job:{job.job_id}", "job_requeued" if current.status == "queued" else "job_failed",
-                    {"job_id": job.job_id, "error": str(exc)},
-                )
+                if current is not None:
+                    self.event_hub.emit(
+                        f"job:{job.job_id}", "job_requeued" if current.status == "queued" else "job_failed",
+                        {"job_id": job.job_id, "error": str(exc)},
+                    )
 
     def _release_ids(self, job, lab):
         conn = get_connection(self.db_path)

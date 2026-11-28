@@ -7,6 +7,7 @@ import type {
   CourseSessionDetail,
   ExportAudit,
   JobItem,
+  RunCleanupItem,
   RunDetail,
   RunSummary,
   SimulationJobPayload,
@@ -58,6 +59,9 @@ export const api = {
   getTherapies: () => request<TherapyDefinition[]>('/therapies'),
   getCases: () => request<CaseSummary[]>('/cases'),
   getRuns: () => request<RunSummary[]>('/runs'),
+  getCleanupRuns: () => request<RunCleanupItem[]>('/run-cleanup'),
+  deleteRun: (runId: string) =>
+    request<{ run_id: string }>(`/runs/${encodeURIComponent(runId)}`, { method: 'DELETE' }),
   getRunDetail: (runId: string) => request<RunDetail>(`/runs/${runId}`),
   createSimulationJob: (payload: SimulationJobPayload) =>
     request<JobItem>('/jobs', {

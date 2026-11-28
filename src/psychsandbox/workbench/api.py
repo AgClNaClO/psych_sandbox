@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import AsyncGenerator, Literal
 
@@ -26,9 +27,10 @@ from fastapi.staticfiles import StaticFiles
 from ..artifacts import find_run_dir, create_artifact_dir
 from ..config import default_config
 from ..datasets import CaseRepository
+from ..runtime.run_management import RunManager
 from ..runtime.storage import SQLiteStore
 from ..therapies import normalize_therapy_id
-from .db import init_db
+from .db import get_db_path, init_db
 from .events import get_event_hub
 from .evolution import EvolutionValidationError, SkillEvolutionLab
 from .export import DataExporter, ExperimentAnalytics
@@ -80,6 +82,7 @@ def create_app(
     # All request handlers open their own short-lived connections via the path.
     sim_store.close()
     trace_directory = trace_dir or config.trace_dir
+    run_manager = RunManager(sim_store_path, trace_directory, workbench_database=get_db_path(db_path))
     assets_directory = assets_dir or (config.project_root / "assets" / "skills" / "sect")
     case_repo = CaseRepository(config.processed_dataset_dir)
 
@@ -140,6 +143,31 @@ def create_app(
     def get_runs():
         return list_experiment_runs(sim_store, trace_directory)
 
+    @app.get("/api/run-cleanup")
+    def list_cleanup_runs():
+        return [
+            {
+                "run_id": run["run_id"], "case_id": run["case_id"], "status": run["status"],
+                "workbench_job_running": run["workbench_job_running"],
+            }
+            for run in run_manager.list_runs()
+            if run["deletion_status"] != "completed" or any(run["workbench_records"].values())
+        ]
+
+    @app.delete("/api/runs/{run_id}")
+    def delete_run(run_id: str):
+        try:
+            run_manager.delete(run_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(status_code=500, detail=f"删除未完成：{exc}") from exc
+        return {"run_id": run_id}
+
     @app.get("/api/simulation-defaults")
     def get_simulation_defaults():
         return {
@@ -167,14 +195,18 @@ def create_app(
 
     @app.post("/api/jobs", response_model=JobResponse)
     def create_job(req: JobCreateRequest):
-        job = job_mgr.enqueue_job(
-            kind=req.kind,
-            lane=req.lane,
-            payload=req.payload,
-            run_id=req.run_id,
-            course_id=req.course_id,
-            max_attempts=req.max_attempts,
-        )
+        try:
+            job = job_mgr.enqueue_job(
+                kind=req.kind,
+                lane=req.lane,
+                payload=req.payload,
+                run_id=req.run_id,
+                course_id=req.course_id,
+                max_attempts=req.max_attempts,
+                trace_dir=trace_directory,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         event_hub.emit("jobs", "job_enqueued", {"job_id": job.job_id, "kind": job.kind, "lane": job.lane})
         return job
 

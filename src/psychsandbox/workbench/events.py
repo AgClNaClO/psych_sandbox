@@ -41,6 +41,10 @@ class EventHub:
                     )
                     if cur.fetchone() is None:
                         return None
+                elif stream.startswith("job:") or (stream == "jobs" and event_type == "job_enqueued"):
+                    job_id = stream.removeprefix("job:") if stream.startswith("job:") else payload["job_id"]
+                    if cur.execute("SELECT 1 FROM jobs WHERE job_id = ?", (job_id,)).fetchone() is None:
+                        return None
                 cur.execute(
                     "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM events WHERE stream = ?",
                     (stream,),

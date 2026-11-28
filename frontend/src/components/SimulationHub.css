@@ -84,6 +84,19 @@
 .sim-history { display: flex; flex-direction: column; flex: 1; min-height: 0; margin-top: 14px; padding-top: 10px; border-top: 1px solid #e9edf4; }
 .sim-run-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .sim-history .section-label { flex-shrink: 0; margin-bottom: 10px; }
+.sim-history .history-cleanup { padding: 3px 5px; font-size: 12px; gap: 4px; }
+.run-cleanup-dialog {
+  width: min(420px, calc(100vw - 32px)); padding: 20px; border: 1px solid #d9e1ec;
+  border-radius: 12px; color: #24354d; background: white;
+}
+.run-cleanup-dialog::backdrop { background: rgba(18, 30, 52, .42); }
+.run-cleanup-dialog h2 { margin: 0 0 14px; font-size: 18px; }
+.run-cleanup-dialog label { display: grid; gap: 6px; }
+.run-cleanup-dialog select { padding: 7px; border: 1px solid #d9e1ec; border-radius: 6px; }
+.run-cleanup-dialog p { margin: 10px 0; font-size: 13px; }
+.run-cleanup-list { max-height: 180px; overflow: auto; padding: 0; list-style: none; }
+.run-cleanup-list li { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; }
+.run-cleanup-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 .section-label { display: flex; align-items: center; gap: 7px; margin-bottom: 12px; color: #677891; }
 .section-label h3 { font-size: 12px; font-weight: 600; color: #3f4e66; }
 .count-badge { font-size: 10px; line-height: 18px; min-width: 19px; padding: 0 5px; text-align: center; border-radius: 5px; background: #eef2f7; color: #7b89a0; }

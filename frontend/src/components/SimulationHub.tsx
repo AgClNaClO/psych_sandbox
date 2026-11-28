@@ -10,6 +10,7 @@ import { getReplayMessages } from '../utils/replay';
 import { getSessionResumePayload } from '../utils/simulation';
 import { newerProgress } from '../utils/progress';
 import { SimulationProgress } from './SimulationProgress';
+import { RunCleanup } from './RunCleanup';
 import './SimulationHub.css';
 
 const therapyNames: Record<string, string> = {
@@ -24,6 +25,8 @@ const statusTone = (status?: string) =>
   : ['running', 'queued'].includes(status ?? '') ? 'info'
   : ['stopped', 'cancelled'].includes(status ?? '') ? 'neutral' : 'warning';
 const formatScore = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value.toFixed(2) : '—';
+const runIdForJob = (job: JobItem) =>
+  job.payload.resume_run_id || job.run_id || job.payload.run_id || job.result?.run_id;
 
 interface SimulationHubProps {
   observerMode?: boolean;
@@ -46,6 +49,7 @@ export const SimulationHub: React.FC<SimulationHubProps> = ({ observerMode = fal
   const [casesError, setCasesError] = useState<string | null>(null);
   const [casesLoadAttempt, setCasesLoadAttempt] = useState(0);
   const [runs, setRuns] = useState<RunSummary[]>([]);
+  const deletedRuns = useRef(new Set<string>());
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [selectedRunDetail, setSelectedRunDetail] = useState<RunDetail | null>(null);
   const [selectedSessionIdx, setSelectedSessionIdx] = useState<number>(1);
@@ -97,8 +101,9 @@ export const SimulationHub: React.FC<SimulationHubProps> = ({ observerMode = fal
 
   const fetchRuns = useCallback(() => {
     return api.getRuns().then((data) => {
-      setRuns(data);
-      setSelectedRunId((current) => current ?? data[0]?.run_id ?? null);
+      const available = data.filter(run => !deletedRuns.current.has(run.run_id));
+      setRuns(available);
+      setSelectedRunId((current) => current ?? available[0]?.run_id ?? null);
     }).catch((error: Error) => setErrorMsg(error.message));
   }, []);
 
@@ -147,11 +152,12 @@ export const SimulationHub: React.FC<SimulationHubProps> = ({ observerMode = fal
           } catch { /* deleted or inaccessible job; fall back to the live list */ }
         }
         if (cancelled) return;
-        setJobs(data);
+        const available = data.filter(job => !deletedRuns.current.has(runIdForJob(job)));
+        setJobs(available);
         setActiveJobId((current) => {
           if (current) return current;
-          return data.find((job) => job.job_id === saved)?.job_id
-            ?? data.find((job) => ['queued', 'running'].includes(job.status))?.job_id ?? null;
+          return available.find((job) => job.job_id === saved)?.job_id
+            ?? available.find((job) => ['queued', 'running'].includes(job.status))?.job_id ?? null;
         });
       } catch (error) {
         if (!cancelled) setErrorMsg((error as Error).message);
@@ -172,7 +178,7 @@ export const SimulationHub: React.FC<SimulationHubProps> = ({ observerMode = fal
     if (!trackedRunId) return;
     let cancelled = false;
     api.getRunDetail(trackedRunId).then((data) => {
-      if (!cancelled) {
+      if (!cancelled && !deletedRuns.current.has(trackedRunId)) {
         setSelectedRunId(trackedRunId);
         setSelectedRunDetail(data);
       }
@@ -216,15 +222,31 @@ export const SimulationHub: React.FC<SimulationHubProps> = ({ observerMode = fal
           if (!cancelled) setJobs(previous => previous.map(item => item.job_id === job.job_id ? job : item));
         }).catch(console.error);
         fetchRuns();
-        if (event.payload.run_id) {
-          setSelectedRunId(event.payload.run_id);
-          api.getRunDetail(event.payload.run_id).then(setSelectedRunDetail).catch(console.error);
+        const runId = event.payload.run_id;
+        if (runId && !deletedRuns.current.has(runId)) {
+          setSelectedRunId(runId);
+          api.getRunDetail(runId).then(data => {
+            if (!cancelled && !deletedRuns.current.has(runId)) setSelectedRunDetail(data);
+          }).catch(console.error);
         }
       }
     }, () => { if (!cancelled) setConnection({ jobId: activeJobId, connected: false }); },
     () => { if (!cancelled) setConnection({ jobId: activeJobId, connected: true }); });
     return () => { cancelled = true; unsub(); };
   }, [activeJobId, fetchRuns]);
+
+  const handleRunsDeleted = (runIds: string[]) => {
+    runIds.forEach(id => deletedRuns.current.add(id));
+    setRuns(previous => previous.filter(run => !runIds.includes(run.run_id)));
+    setSelectedRunId(current => current && runIds.includes(current) ? null : current);
+    setSelectedRunDetail(current => current && runIds.includes(current.run_id) ? null : current);
+    setJobs(previous => previous.filter(job => !runIds.includes(runIdForJob(job))));
+    if (trackedJob && runIds.includes(runIdForJob(trackedJob))) {
+      setActiveJobId(null);
+      try { localStorage.removeItem('simulationJobId'); } catch { /* storage unavailable */ }
+    }
+    void fetchRuns();
+  };
 
   const handleStartSimulation = async (resumeRun?: RunDetail) => {
     if (loading || observerMode || jobs.some((job) => ['queued', 'running'].includes(job.status))) return;
@@ -427,6 +449,7 @@ export const SimulationHub: React.FC<SimulationHubProps> = ({ observerMode = fal
 
           <section className="sim-history" aria-label="历史运行记录">
             <div className="section-label"><History size={15} /><h3>历史运行</h3><span className="count-badge">{runs.length}</span>
+              {!observerMode && <RunCleanup statusLabels={statusLabels} onDeleted={handleRunsDeleted} />}
               <button className="icon-button" onClick={fetchRuns} aria-label="刷新运行记录" title="刷新运行记录"><RotateCcw size={14} /></button>
             </div>
             <div className="sim-run-list">

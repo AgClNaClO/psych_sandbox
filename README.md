@@ -369,6 +369,8 @@ psych-sandbox visualize --run run-xxxxxxxxxxxx
 
 ### 列出或删除运行
 
+在工作台的「自动实验台 → 历史运行 → 清理案例」可按案例预览并删除历史运行。命令行支持按运行编号清理。
+
 ```bat
 psych-sandbox runs list
 psych-sandbox runs delete --run run-xxxxxxxxxxxx

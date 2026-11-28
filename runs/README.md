@@ -1,6 +1,8 @@
 # 生成产物入口
 
-测试写入 [tests](tests/README.md)，正式运行及探针写入 [runtime](runtime/README.md)，每次调用独立目录。目录内容被Git忽略，入口说明保留。
+测试写入 [tests](tests/README.md)，正式运行及探针写入 [runtime](runtime/README.md)，每次调用独立目录。生成产物由 Git 忽略。
+
+在工作台的「自动实验台 → 历史运行 → 清理案例」选择案例、核对运行编号并确认删除。也可通过 `psych-sandbox runs delete --run <编号>` 预览指定运行，确认后加 `--yes`。
 
 截至 2026-11-10，正式产物还包括数据转换进度、替换前的 processed 备份、技能独立试验和 Web 导出。工作台进度快照写入现有工作台数据库，不为每次进度更新创建目录；共享数据库与启动器日志属于持续使用的运行文件。
 

@@ -42,6 +42,13 @@ export interface RunSummary {
   holistic_score: number | null;
 }
 
+export interface RunCleanupItem {
+  run_id: string;
+  case_id: string | null;
+  status: string | null;
+  workbench_job_running: boolean;
+}
+
 export interface SkillEvidenceItem {
   skill_id: string;
   evidence_quote: string;
