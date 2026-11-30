@@ -18,8 +18,9 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ValidationError
 
 from .domain import ClinicalSummary, ScaleItems
+from .concurrency import model_concurrency
 from .request_control import (
-    RequestSlots, RequestTiming, current_request, instrumented_http_client, model_concurrency,
+    RequestSlots, RequestTiming, current_request, instrumented_http_client,
 )
 
 if TYPE_CHECKING:
@@ -288,7 +289,6 @@ class OpenAICompatibleGateway(ModelGateway):
                     role="embedding",
                     output_schema_name="Embedding",
                     model=model,
-                    base_url=base_url,
                     call=lambda batch=batch: client.embeddings.create(
                         model=model, input=batch, encoding_format="float",
                     ),
@@ -302,7 +302,6 @@ class OpenAICompatibleGateway(ModelGateway):
     async def _call_transport(
         self, *, role: str, output_schema_name: str,
         call: Callable[[], Awaitable[Any]], model: str | None = None,
-        base_url: str | None = None,
     ) -> Any:
         """Run one transport call under the configured transient-retry budget.
 
@@ -316,9 +315,8 @@ class OpenAICompatibleGateway(ModelGateway):
         """
         attempt_number = 0
         request_model = model if model is not None else getattr(self, "models", {}).get(role, "")
-        endpoint = base_url or str(getattr(getattr(self, "client", None), "base_url", ""))
         timing = RequestTiming(RequestSlots(
-            endpoint, request_model, getattr(self, "request_limit", None) or model_concurrency(),
+            getattr(self, "request_limit", None) or model_concurrency(),
         ))
         timing_token = current_request.set(timing)
         outcome = "cancelled"

@@ -7,6 +7,7 @@ import uuid
 import traceback
 from contextlib import ExitStack
 from collections.abc import Callable
+from typing import Awaitable
 from pathlib import Path
 
 from ..agents.client import ClientAgent
@@ -144,6 +145,7 @@ class CounselingSandbox:
         run_id: str | None = None,
         should_stop: Callable[[], bool] | None = None,
         status_progress: Callable[[RunProgress], None] | None = None,
+        after_session: Callable[[str, SessionRecord, Callable[[], None]], Awaitable[None]] | None = None,
     ) -> RunResult:
         with single_simulation(), ExitStack() as resources:
             target_run_id = resume_run_id or run_id
@@ -152,6 +154,7 @@ class CounselingSandbox:
             return await self._run_case(
                 case_id, therapy, session_count, seed, resume_run_id, progress_callback, turn_progress, resources,
                 run_id=run_id, should_stop=should_stop, status_progress=status_progress,
+                after_session=after_session,
             )
 
     async def _run_case(
@@ -160,6 +163,7 @@ class CounselingSandbox:
         run_id: str | None = None,
         should_stop: Callable[[], bool] | None = None,
         status_progress: Callable[[RunProgress], None] | None = None,
+        after_session: Callable[[str, SessionRecord, Callable[[], None]], Awaitable[None]] | None = None,
     ) -> RunResult:
         session_count = session_count if session_count is not None else self.config.session_count
         if not 1 <= session_count <= 100:
@@ -205,7 +209,9 @@ class CounselingSandbox:
         memory = self.store.load_memory(resume_run_id) if resume_run_id else None
         if previous_sessions and memory is None:
             raise ValueError("Saved session is missing its committed memory")
-        if previous_sessions and previous_sessions[-1].longitudinal_report and previous_sessions[-1].longitudinal_report.stage_action == "close":
+        last_progress = previous_sessions[-1].longitudinal_report if previous_sessions else None
+        closed_course = bool(last_progress and last_progress.stage_action == "close")
+        if closed_course and (after_session is None or existing["status"] == "completed"):
             raise ValueError("The saved course is already closed")
         if memory is not None:
             if any("legacy unlocked_profile" in item for item in memory.migration_warnings):
@@ -297,11 +303,22 @@ class CounselingSandbox:
                 status_progress(RunProgress(phase, index, session_count, len(sessions),
                                             time.monotonic() - run_started_at))
 
+        async def process_committed_session(session: SessionRecord) -> None:
+            if after_session:
+                await after_session(run_id, session, lambda: report_phase("skill_evolution", session.session_index))
+
         report_phase("preparing", len(sessions))
         with local_temp_dir(self.run_dir / "tmp"):
             try:
                 stopped_at_boundary = False
-                for session_index in range(start, session_count + 1):
+                if after_session:
+                    for session in previous_sessions:
+                        if should_stop and should_stop():
+                            stopped_at_boundary = True
+                            break
+                        await process_committed_session(session)
+                remaining_sessions = () if stopped_at_boundary or closed_course else range(start, session_count + 1)
+                for session_index in remaining_sessions:
                     if should_stop and should_stop():
                         notify(f"收到在会谈边界停止请求，Session {session_index} 未开始，停止仿真")
                         stopped_at_boundary = True
@@ -414,6 +431,7 @@ class CounselingSandbox:
                     self._sync_jsonl(run_id)
                     sessions.append(session)
                     report_phase("committed", session_index)
+                    await process_committed_session(session)
                     elapsed = time.monotonic() - run_started_at
                     completed = session_index - start + 1
                     remaining = session_count - session_index
@@ -430,7 +448,7 @@ class CounselingSandbox:
                         or session.longitudinal_report.stage_action == "close"
                     ):
                         break
-                    if should_stop and should_stop():
+                    if (after_session is None or session_index < session_count) and should_stop and should_stop():
                         notify("会谈已提交，收到在会谈边界停止请求，停止后续会谈")
                         stopped_at_boundary = True
                         break

@@ -169,3 +169,18 @@ def test_api_and_both_workers_can_initialize_the_same_new_database(tmp_path):
         assert conn.execute("PRAGMA integrity_check;").fetchone()[0] == "ok"
     finally:
         conn.close()
+
+def test_single_suggestion_migration_preserves_review(tmp_path):
+    path = tmp_path / "workbench.sqlite3"
+    legacy = db.SUGGESTION_SCHEMA.replace(
+        "  suggestion_index INTEGER NOT NULL DEFAULT 1 CHECK(suggestion_index >= 1),", ""
+    ).replace("PRIMARY KEY(run_id, session_index, suggestion_index)", "PRIMARY KEY(run_id, session_index)")
+    with sqlite3.connect(path) as conn:
+        conn.execute(legacy)
+        conn.execute("INSERT INTO run_skill_suggestions VALUES ('r',1,2,'b','cbt','h','{}','accepted','rel','time')")
+    db.init_db(path)
+    db.init_db(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT suggestion_index, status, release_id, decided_at FROM run_skill_suggestions").fetchall() == [
+            (1, "accepted", "rel", "time")
+        ]

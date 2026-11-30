@@ -9,10 +9,10 @@ import type {
   JobItem,
   RunCleanupItem,
   RunDetail,
+  RunSkillSuggestion,
   RunSummary,
+  SkillReviewDecision,
   SimulationJobPayload,
-  SkillProposal,
-  SkillRelease,
   TherapyDefinition,
 } from '../types';
 
@@ -63,6 +63,13 @@ export const api = {
   deleteRun: (runId: string) =>
     request<{ run_id: string }>(`/runs/${encodeURIComponent(runId)}`, { method: 'DELETE' }),
   getRunDetail: (runId: string) => request<RunDetail>(`/runs/${runId}`),
+  getRunSkillSuggestions: (runId: string) =>
+    request<RunSkillSuggestion[]>('/runs/' + encodeURIComponent(runId) + '/skill-suggestions'),
+  decideRunSkillSuggestion: (runId: string, sessionIndex: number, suggestionIndex: number, decision: SkillReviewDecision) =>
+    request<RunSkillSuggestion>(
+      '/runs/' + encodeURIComponent(runId) + '/skill-suggestions/' + sessionIndex + '/decision?suggestion_index=' + suggestionIndex,
+      { method: 'POST', body: JSON.stringify({ decision }) },
+    ),
   createSimulationJob: (payload: SimulationJobPayload) =>
     request<JobItem>('/jobs', {
       method: 'POST',
@@ -131,40 +138,6 @@ export const api = {
     request<Course>(`/courses/${courseId}/close?reason=${encodeURIComponent(reason)}`, { method: 'POST' }),
 
   // 3. 技能实验室
-  getSkillReleases: (therapy?: string) =>
-    request<SkillRelease[]>(therapy ? `/skills/releases?therapy=${therapy}` : '/skills/releases'),
-  getSkillRelease: (releaseId: string) => request<SkillRelease>(`/skills/releases/${releaseId}`),
-  rollbackRelease: (releaseId: string, therapy: string) =>
-    request<SkillRelease>(`/skills/releases/${releaseId}/rollback?therapy=${therapy}`, { method: 'POST' }),
-  getProposals: (therapy?: string) =>
-    request<SkillProposal[]>(therapy ? `/skills/proposals?therapy=${therapy}` : '/skills/proposals'),
-  submitProposal: (data: any) =>
-    request<SkillProposal>('/skills/proposals', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    }),
-  getProposal: (id: string) => request<SkillProposal>(`/skills/proposals/${id}`),
-  reviewProposal: (
-    proposalId: string,
-    data: {
-      reviewer_id: string;
-      reviewer_name: string;
-      verdict: 'approve' | 'reject' | 'revise';
-      rationale: string;
-      checklist: Record<string, boolean>;
-    }
-  ) =>
-    request(`/skills/proposals/${proposalId}/reviews`, {
-      method: 'POST',
-      body: JSON.stringify(data),
-    }),
-  publishProposal: (proposalId: string, publishedBy: string, releaseName: string) =>
-    request<SkillRelease>(
-      `/skills/proposals/${proposalId}/publish?published_by=${encodeURIComponent(
-        publishedBy
-      )}&release_name=${encodeURIComponent(releaseName)}`,
-      { method: 'POST' }
-    ),
   getSkillTree: (therapy: string) => request<any>(`/skills/tree/${therapy}`),
 
   // 4. 评测中心与数据导出

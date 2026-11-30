@@ -20,6 +20,7 @@ from .artifacts import (
     create_artifact_dir, exclusive_run_dir, latest_data_dir, local_temp_dir, runtime_root,
     set_latest_data, write_json,
 )
+from .concurrency import model_concurrency
 from .console import ProgressDisplay, enable_vt, progress_text
 from .runtime.progress import PHASE_LABELS, RunProgress, ScoringProgress, TurnProgress
 from .config import default_config
@@ -87,8 +88,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--atomizer", choices=["extractive", "rules"], default="extractive"
     )
     convert.add_argument(
-        "--concurrency", type=_conversion_concurrency, default=5,
-        help="抽取请求的最大并发数，1–32，默认 5；设为 1 串行执行",
+        "--concurrency", type=_conversion_concurrency,
+        help="抽取请求的最大并发数，1–32，默认使用项目并发设置（3）；设为 1 串行执行",
     )
     convert.add_argument("--no-progress", action="store_true", help="关闭转换进度输出；标准输出仍为 JSON")
 
@@ -526,9 +527,10 @@ async def _convert_data(args: argparse.Namespace, root: Path) -> dict:
             "schema-v4 runtime cache is atomic and must be compiled with --therapy all"
         )
     therapies = ["bt", "cbt", "het", "pdt", "pmt"]
-    concurrency = getattr(args, "concurrency", 5)
-    if isinstance(concurrency, bool) or not isinstance(concurrency, int) or not 1 <= concurrency <= 32:
+    concurrency = getattr(args, "concurrency", None)
+    if concurrency is not None and (type(concurrency) is not int or not 1 <= concurrency <= 32):
         raise ValueError("conversion concurrency must be an integer from 1 to 32")
+    concurrency = model_concurrency(concurrency)
     root = root.resolve()
     source_dir = root
     if not all((source_dir / "data" / therapy).is_dir() for therapy in therapies):

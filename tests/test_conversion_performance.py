@@ -43,7 +43,7 @@ def test_bounded_conversion_reuses_pilot_and_duplicate_inputs(conversion_source)
         conversion_source, output, therapy="cbt", gateway=gateway,
         concurrency=4, cache_dir=conversion_source / "cache", progress_callback=ticks.append,
     ))
-    assert gateway.peak == 4
+    assert gateway.peak == 3
     assert gateway.active == 0
     keys = [(r["source_path"], r["source_text"], r["purpose"]) for r in gateway.requests]
     assert len(keys) == len(set(keys)) == 41  # 40 unique fields + one shared social field.
@@ -112,7 +112,7 @@ def test_cancelling_conversion_drains_all_workers(conversion_source):
         with pytest.raises(asyncio.CancelledError):
             await task
         assert gateway.active == 0
-        assert len(gateway.requests) == 4
+        assert len(gateway.requests) == 3
     asyncio.run(run())
 
 
@@ -162,7 +162,7 @@ def test_conversion_progress_is_separate_from_json_and_bounded_when_redirected()
 
 def test_cli_conversion_options_reject_invalid_limits():
     parser = cli.build_parser()
-    assert parser.parse_args(["data", "convert"]).concurrency == 5
+    assert parser.parse_args(["data", "convert"]).concurrency is None
     assert parser.parse_args(["data", "convert", "--concurrency", "1", "--no-progress"]).no_progress
     for value in ("0", "33", "1.5", "text"):
         with pytest.raises(SystemExit):

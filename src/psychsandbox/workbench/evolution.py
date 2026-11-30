@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import uuid
 from typing import Any, Literal
 from pathlib import Path
@@ -86,13 +87,22 @@ class SkillEvolutionLab:
                     skill_id=skill_id, name=data["name"], description=data["description"],
                     therapy=release.therapy, stages=[stage], meta_skill_id=parent.meta_skill_id,
                     when_to_use=data["timing"], triggers=data["triggers"],
+                    contraindications=data.get("contraindications", []),
+                    version=data.get("version", 1),
                     source=f"release:{release.release_id}",
                     paths={stage.value: f"{release.therapy} / {stage.value} / {parent.name} / {data['name']}"},
                 )
                 if previous:
+                    paths = previous.paths
+                    if "version" in data and stage.value in paths:
+                        prefix = paths[stage.value].rpartition(" / ")[0]
+                        paths = {**paths, stage.value: f"{prefix} / {replacement.name} [{skill_id}]"}
                     replacement = previous.model_copy(update={
+                        "paths": paths,
                         "name": replacement.name, "description": replacement.description,
                         "when_to_use": replacement.when_to_use, "triggers": replacement.triggers,
+                        "contraindications": data.get("contraindications", previous.contraindications),
+                        "version": data.get("version", previous.version),
                         "source": replacement.source,
                     })
                 registry.atomic_skills[skill_id] = replacement
@@ -185,45 +195,44 @@ class SkillEvolutionLab:
         set_active: bool = False,
     ) -> SkillReleaseResponse:
         norm_therapy = normalize_therapy_id(therapy)
-        release_id = f"rel-{uuid.uuid4().hex[:12]}"
-        now = utc_now()
-        tree_hash = self.compute_tree_hash(norm_therapy, overlay_skills)
-
         conn = get_connection(self.db_path)
         try:
             with db_transaction(conn) as cur:
-                cur.execute(
-                    """INSERT INTO skill_releases
-                    (release_id, therapy, name, description, tree_hash, parent_release_id,
-                     overlay_skills_json, created_by, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        release_id,
-                        norm_therapy,
-                        name,
-                        description,
-                        tree_hash,
-                        parent_release_id,
-                        json.dumps(overlay_skills or {}, ensure_ascii=False),
-                        created_by,
-                        now,
-                    ),
+                release_id = self.write_release(
+                    cur, norm_therapy, name, description, created_by, overlay_skills or {},
+                    parent_release_id, set_active,
                 )
-                if set_active:
-                    cur.execute(
-                        """INSERT OR REPLACE INTO active_skill_releases
-                        (therapy, release_id, updated_at) VALUES (?, ?, ?)""",
-                        (norm_therapy, release_id, now),
-                    )
-
             self.events.emit(
-                "skills",
-                "release_created",
+                "skills", "release_created",
                 {"release_id": release_id, "therapy": norm_therapy, "is_active": set_active},
             )
             return self.get_release(release_id)
         finally:
             conn.close()
+
+    def write_release(
+        self, cur: sqlite3.Cursor, therapy: str, name: str, description: str,
+        created_by: str, overlay_skills: dict[str, Any], parent_release_id: str | None,
+        set_active: bool,
+    ) -> str:
+        """Insert the snapshot and update its pointer within the caller's transaction."""
+        release_id = f"rel-{uuid.uuid4().hex[:12]}"
+        now = utc_now()
+        cur.execute(
+            """INSERT INTO skill_releases
+            (release_id, therapy, name, description, tree_hash, parent_release_id,
+             overlay_skills_json, created_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (release_id, therapy, name, description, self.compute_tree_hash(therapy, overlay_skills),
+             parent_release_id, json.dumps(overlay_skills, ensure_ascii=False), created_by, now),
+        )
+        if set_active:
+            cur.execute(
+                """INSERT OR REPLACE INTO active_skill_releases
+                (therapy, release_id, updated_at) VALUES (?, ?, ?)""",
+                (therapy, release_id, now),
+            )
+        return release_id
 
     def get_release(self, release_id: str) -> SkillReleaseResponse | None:
         conn = get_connection(self.db_path)

@@ -177,6 +177,20 @@
 .empty-state-steps > span { display: flex; align-items: center; gap: 5px; }
 .simulation-empty .config-toggle { margin-top: 22px; }
 
+.skill-review .insight-muted { margin-bottom: 8px; }
+.skill-review-item { border-top: 1px solid #e3e9f2; padding: 7px 0; font-size: 12px; }
+.skill-review-item summary { cursor: pointer; overflow-wrap: anywhere; }
+.skill-review-item summary .tag { margin-left: 4px; white-space: nowrap; }
+.skill-review-body { display: grid; gap: 7px; padding-top: 8px; color: #435571; overflow-wrap: anywhere; }
+.skill-review-body small { color: #61738d; }
+.skill-review-definition { background: #f6f8fc; border: 1px solid #e3e9f2; border-radius: 6px; padding: 8px; }
+.skill-review-definition h5, .skill-review-definition p { margin-bottom: 5px; }
+.skill-review-definition dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 7px; }
+.skill-review-definition dt { font-weight: 600; }
+.skill-review-definition dd { margin: 0; }
+.skill-review-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.skill-review-error { color: #a23232; }
+
 .sim-inspector { background: #f8fafd; }
 .inspector-icon { color: #5c8b7d; background: #f0f8f5; border-color: #dceee7; }
 .simulation-workspace .sim-inspector-body { display: flex; flex-direction: column; gap: 12px; padding: 12px; }
@@ -228,7 +242,7 @@ summary::-webkit-details-marker { display: none; }
 .plan-objectives > li { padding-left: 2px; margin-bottom: 8px; }
 .plan-objectives > li::marker { color: #afc2df; }
 .memory-counts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-.memory-counts > div { display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 8px 0; border-radius: 6px; background: #f7f9fc; }
+.memory-counts > button { border: 1px solid transparent; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 8px 0; border-radius: 6px; background: #f7f9fc; }
 .memory-counts strong { font-size: 19px; color: #667e9e; font-weight: 550; }
 .memory-counts span { font-size: 9px; color: #9aa8bb; }
 .supervision-pending { display: flex; gap: 9px; color: #a1b0c3; padding: 8px 4px; font-size: 10px; line-height: 1.8; }
@@ -328,3 +342,11 @@ summary::-webkit-details-marker { display: none; }
 @media (prefers-reduced-motion: reduce) {
   .simulation-workspace *, .workbench-header * { transition: none; animation: none; }
 }
+
+.memory-counts > button:hover, .memory-counts > button[aria-expanded="true"] { border-color: #9eb7df; background: #eff5ff; }
+.memory-detail-list { margin-top: 10px; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.memory-detail-list ul { padding-left: 18px; }
+.memory-detail-list small { display: block; color: #657690; }
+.skill-tree-review { display: grid; gap: 8px; margin-bottom: 18px; }
+.skill-tree-review label { display: grid; gap: 4px; }
+.skill-tree-review select { max-width: 100%; padding: 6px; }

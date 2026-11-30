@@ -11,6 +11,7 @@ import { getSessionResumePayload } from '../utils/simulation';
 import { newerProgress } from '../utils/progress';
 import { SimulationProgress } from './SimulationProgress';
 import { RunCleanup } from './RunCleanup';
+import { MemoryDetails } from './MemoryDetails';
 import './SimulationHub.css';
 
 const therapyNames: Record<string, string> = {
@@ -28,10 +29,6 @@ const formatScore = (value: unknown) => typeof value === 'number' && Number.isFi
 const runIdForJob = (job: JobItem) =>
   job.payload.resume_run_id || job.run_id || job.payload.run_id || job.result?.run_id;
 
-interface SimulationHubProps {
-  observerMode?: boolean;
-}
-
 const normalizeTherapy = (th?: string): string => {
   if (!th) return '';
   const s = th.toLowerCase().trim().replace('-', '_');
@@ -43,7 +40,7 @@ const normalizeTherapy = (th?: string): string => {
   return s;
 };
 
-export const SimulationHub: React.FC<SimulationHubProps> = ({ observerMode = false }) => {
+export const SimulationHub: React.FC = () => {
   const [cases, setCases] = useState<CaseSummary[]>([]);
   const [casesLoading, setCasesLoading] = useState(true);
   const [casesError, setCasesError] = useState<string | null>(null);
@@ -249,7 +246,7 @@ export const SimulationHub: React.FC<SimulationHubProps> = ({ observerMode = fal
   };
 
   const handleStartSimulation = async (resumeRun?: RunDetail) => {
-    if (loading || observerMode || jobs.some((job) => ['queued', 'running'].includes(job.status))) return;
+    if (loading || jobs.some((job) => ['queued', 'running'].includes(job.status))) return;
     const resumePayload = resumeRun ? getSessionResumePayload(resumeRun) : null;
     if (resumeRun && !resumePayload) return;
     try {
@@ -440,16 +437,16 @@ export const SimulationHub: React.FC<SimulationHubProps> = ({ observerMode = fal
                 </>}
               </div>
             </div>
-            <button type="submit" className="btn btn-primary start-simulation" disabled={loading || observerMode || simulationBusy || !defaultsReady || casesLoading || !!casesError || !selectedCaseId}>
+            <button type="submit" className="btn btn-primary start-simulation" disabled={loading || simulationBusy || !defaultsReady || casesLoading || !!casesError || !selectedCaseId}>
               {loading ? <RotateCcw size={15} className="animate-spin" /> : <Play size={15} />}
-              {observerMode ? '观察者模式' : loading ? '正在提交…' : simulationBusy ? '实验进行中' : '启动后台实验'}
+              {loading ? '正在提交…' : simulationBusy ? '实验进行中' : '启动后台实验'}
             </button>
             {errorMsg && <div className="sim-error" role="alert">{errorMsg}</div>}
           </form>
 
           <section className="sim-history" aria-label="历史运行记录">
             <div className="section-label"><History size={15} /><h3>历史运行</h3><span className="count-badge">{runs.length}</span>
-              {!observerMode && <RunCleanup statusLabels={statusLabels} onDeleted={handleRunsDeleted} />}
+              <RunCleanup statusLabels={statusLabels} onDeleted={handleRunsDeleted} />
               <button className="icon-button" onClick={fetchRuns} aria-label="刷新运行记录" title="刷新运行记录"><RotateCcw size={14} /></button>
             </div>
             <div className="sim-run-list">
@@ -485,10 +482,10 @@ export const SimulationHub: React.FC<SimulationHubProps> = ({ observerMode = fal
           <div className="replay-actions">
             <button className="btn btn-secondary config-toggle" aria-controls="simulation-config" aria-expanded={configOpen} onClick={() => { setConfigOpen(true); setInspectorOpen(false); }}><Settings2 size={14} />实验配置</button>
             {showResume && <button className="btn btn-secondary resume-simulation" onClick={() => handleStartSimulation(displayedRun)}
-              disabled={loading || observerMode || simulationBusy || !resumePayload}
+              disabled={loading || simulationBusy || !resumePayload}
               title="从最后已提交的会谈边界恢复，沿用原实验配置"><RotateCcw size={13} />从会谈边界续跑</button>}
-            <button className="btn btn-secondary" onClick={handleStopAtBoundary} disabled={!jobRunning || observerMode} title="在下一会谈开始前停止"><Square size={13} />边界停止</button>
-            <button className="btn btn-quiet-danger" onClick={handleCancelJob} disabled={!jobRunning || observerMode}><XCircle size={14} />取消任务</button>
+            <button className="btn btn-secondary" onClick={handleStopAtBoundary} disabled={!jobRunning} title="在下一会谈开始前停止"><Square size={13} />边界停止</button>
+            <button className="btn btn-quiet-danger" onClick={handleCancelJob} disabled={!jobRunning}><XCircle size={14} />取消任务</button>
             {displayedRun && runSummary?.has_html_report && <a href={`/api/runs/${displayedRun.run_id}/report`} target="_blank" rel="noreferrer" className="btn btn-secondary report-link"><FileText size={14} />查看报告</a>}
             <button className="btn btn-secondary inspector-toggle" aria-controls="simulation-inspector" aria-expanded={inspectorOpen} onClick={() => { setInspectorOpen(!inspectorOpen); setConfigOpen(false); }}><PanelRightOpen size={14} />分析与督导</button>
           </div>
@@ -585,10 +582,7 @@ export const SimulationHub: React.FC<SimulationHubProps> = ({ observerMode = fal
 
           {currentSession?.memory_snapshot && <details className="insight-card insight-details" open>
             <summary><History size={15} /><h3>允许记忆</h3><ChevronDown size={14} /></summary>
-            <div className="memory-counts"><div><strong>{currentSession.memory_snapshot.known_background?.facts?.length ?? 0}</strong><span>已披露证据</span></div>
-              <div><strong>{currentSession.memory_snapshot.last_homework?.length ?? 0}</strong><span>开放作业</span></div>
-              <div><strong>{currentSession.memory_snapshot.checklist?.open_items?.length ?? 0}</strong><span>未完成事项</span></div>
-            </div>
+            <MemoryDetails key={selectedRunId + '-' + currentSession.session_index} snapshot={currentSession.memory_snapshot} />
           </details>}
           {!report && <div className="supervision-pending"><ShieldCheck size={16} /><p>整体督导在完整轨迹结束后评分。<br />已有报告会显示在这里。</p></div>}
         </div>

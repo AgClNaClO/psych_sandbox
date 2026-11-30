@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import subprocess
 import sys
 
 import pytest
@@ -11,7 +12,8 @@ from pydantic import BaseModel
 from tenacity import wait_fixed
 
 from psychsandbox.model_client import OpenAICompatibleGateway, model_diagnostic_scope
-from psychsandbox.request_control import RequestSlots, instrumented_http_client, model_concurrency
+from psychsandbox.concurrency import model_concurrency
+from psychsandbox.request_control import RequestSlots, instrumented_http_client
 
 
 # Current SDKs can select httpx2; older supported SDKs use httpx.
@@ -58,8 +60,10 @@ def metrics(directory):
             for line in path.read_text(encoding="utf-8").splitlines()]
 
 
-def test_actual_http_requests_share_five_slots_across_gateways_and_roles(tmp_path, monkeypatch):
-    monkeypatch.setenv("MODEL_MAX_CONCURRENCY", "5")
+@pytest.mark.parametrize(("enabled", "limit"), [("1", 3), ("0", 1)])
+def test_actual_http_requests_share_slots_across_gateways_and_roles(tmp_path, monkeypatch, enabled, limit):
+    monkeypatch.setenv("MODEL_MAX_CONCURRENCY", "3")
+    monkeypatch.setenv("MODEL_CONCURRENCY_ENABLED", enabled)
     active = peak = 0
     filled = asyncio.Event()
     release = asyncio.Event()
@@ -68,7 +72,7 @@ def test_actual_http_requests_share_five_slots_across_gateways_and_roles(tmp_pat
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
-        if active == 5:
+        if active == limit:
             filled.set()
         try:
             await release.wait()
@@ -87,7 +91,7 @@ def test_actual_http_requests_share_five_slots_across_gateways_and_roles(tmp_pat
         try:
             await asyncio.wait_for(filled.wait(), 3)
             await asyncio.sleep(.02)
-            assert active == peak == 5
+            assert active == peak == limit
             release.set()
             assert all(result.value == 7 for result in await asyncio.gather(*tasks))
         finally:
@@ -154,7 +158,7 @@ def test_cancelled_request_is_recorded_and_releases_slot(tmp_path, monkeypatch):
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            async with RequestSlots(str(gateway.client.base_url), "ecnu-max", 1).acquire():
+            async with RequestSlots(1).acquire():
                 pass
         finally:
             task.cancel()
@@ -175,35 +179,42 @@ from psychsandbox.request_control import RequestSlots
 async def main():
     async with AsyncExitStack() as stack:
         for _ in range(5):
-            await stack.enter_async_context(RequestSlots('test-process', 'ecnu-max', 5).acquire())
+            await stack.enter_async_context(RequestSlots(5).acquire())
         print('locked', flush=True)
         await asyncio.Event().wait()
 asyncio.run(main())
 """
 
     async def scenario():
-        process = await asyncio.create_subprocess_exec(sys.executable, "-B", "-c", script,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        # A regular file also works on Windows hosts that restrict named pipes.
+        ready = tmp_path / "child-output.txt"
+        with ready.open("wb") as output:
+            process = subprocess.Popen([sys.executable, "-B", "-c", script], stdout=output)
         acquired = asyncio.Event()
 
         async def acquire():
-            async with RequestSlots("test-process", "ecnu-max", 5).acquire():
+            async with RequestSlots(5).acquire():
                 acquired.set()
 
         task = None
         try:
-            assert (await asyncio.wait_for(process.stdout.readline(), 10)).strip() == b"locked"
+            async def wait_for_slots():
+                while ready.read_bytes().strip() != b"locked":
+                    assert process.poll() is None, "child exited before acquiring all slots"
+                    await asyncio.sleep(.025)
+
+            await asyncio.wait_for(wait_for_slots(), 10)
             task = asyncio.create_task(acquire())
             await asyncio.sleep(.075)
             assert not acquired.is_set()
             process.terminate()
-            await asyncio.wait_for(process.wait(), 5)
+            await asyncio.to_thread(process.wait, 5)
             await asyncio.wait_for(task, 3)
             assert acquired.is_set()
         finally:
-            if process.returncode is None:
+            if process.poll() is None:
                 process.kill()
-                await process.wait()
+                await asyncio.to_thread(process.wait, 5)
             if task is not None:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)

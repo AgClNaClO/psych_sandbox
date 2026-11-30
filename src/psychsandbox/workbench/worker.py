@@ -30,6 +30,7 @@ from .db import db_transaction, get_connection, init_db, utc_now
 from .job_manager import JobManager
 from .evolution import SkillEvolutionLab
 from .models import JobLane, JobResponse, SimulationJobPayload
+from .run_skill_suggestions import RunSkillSuggestions
 from .events import get_event_hub
 from .interactive import CourseManager, InteractiveRunner
 from ..runtime import CounselingSandbox
@@ -37,7 +38,7 @@ from ..runtime.progress import RunProgress, ScoringProgress, SimulationProgressT
 from ..runtime.storage import SQLiteStore
 from ..runtime.run_management import available_run_dir
 from ..visualization import generate_run_report
-from ..domain import SandboxConfig
+from ..domain import SandboxConfig, SessionRecord
 from ..model_client import create_gateway
 from ..agents.counselor import CounselorAgent
 from ..config import default_config
@@ -170,11 +171,11 @@ class WorkbenchWorker:
                         {"job_id": job.job_id, "error": str(exc)},
                     )
 
-    def _release_ids(self, job, lab):
+    def _release_ids(self, job: JobResponse, run_id: str | None = None) -> list[str]:
         conn = get_connection(self.db_path)
         try:
             with db_transaction(conn) as cur:
-                cur.execute("SELECT payload_json FROM jobs WHERE job_id = ? AND attempt = ? AND lease_owner = ? AND status = 'running' AND lease_expires_at > ?", (job.job_id, job.attempt, self.worker_id, utc_now()))
+                cur.execute("SELECT 1 FROM jobs WHERE job_id = ? AND attempt = ? AND lease_owner = ? AND status = 'running' AND lease_expires_at > ?", (job.job_id, job.attempt, self.worker_id, utc_now()))
                 row = cur.fetchone()
                 if not row:
                     raise RuntimeError("Job lease lost before skill resolution")
@@ -182,7 +183,12 @@ class WorkbenchWorker:
                 snapshot = cur.fetchone()
                 if snapshot:
                     return json.loads(snapshot["release_ids_json"])
-                release_ids = [r.release_id for r in lab.list_releases() if r.is_active]
+                previous = cur.execute(
+                    """SELECT s.release_ids_json FROM job_skill_snapshots s JOIN jobs j ON s.job_id=j.job_id
+                       WHERE j.kind='simulation' AND j.run_id=? ORDER BY j.rowid LIMIT 1""", (run_id,),
+                ).fetchone() if run_id else None
+                release_ids = (json.loads(previous["release_ids_json"]) if previous else
+                               [r[0] for r in cur.execute("SELECT release_id FROM active_skill_releases ORDER BY therapy")])
                 cur.execute("INSERT INTO job_skill_snapshots VALUES (?, ?)", (job.job_id, json.dumps(release_ids)))
                 return release_ids
         finally:
@@ -228,7 +234,8 @@ class WorkbenchWorker:
         sandbox = CounselingSandbox(config, gateway=gateway)
 
         lab = SkillEvolutionLab(self.db_path, sandbox.config.project_root / "assets/skills/sect")
-        registry = lab.runtime_registry(sandbox.config.project_root, self._release_ids(job, lab))
+        registry = lab.runtime_registry(config.project_root, self._release_ids(job, run_id))
+        suggestions = RunSkillSuggestions(lab, config.project_root)
         sandbox.registry = registry
         sandbox.skill_catalog = SkillCatalog(registry)
         sandbox.counselor.skill_catalog = sandbox.skill_catalog
@@ -268,10 +275,17 @@ class WorkbenchWorker:
                 f"job:{job.job_id}",
                 "simulation_progress",
                 {"message": msg, "job_id": job.job_id, "run_id": run_id},
+                job_fence=(job.job_id, job.attempt, self.worker_id),
             )
 
         def should_stop() -> bool:
             return self._stop_requested_for_job or self._cancel_requested_for_job
+
+        async def suggest(committed_run_id: str, session: SessionRecord, phase: Callable[[], None]) -> None:
+            await suggestions.capture(
+                committed_run_id, session, registry, gateway, phase, progress_cb,
+                (job.job_id, job.attempt, self.worker_id),
+            )
 
         try:
             try:
@@ -292,7 +306,9 @@ class WorkbenchWorker:
                     seed=seed, resume_run_id=resume_run_id, run_id=run_id,
                     progress_callback=progress_cb, should_stop=should_stop,
                     turn_progress=status_cb, status_progress=status_cb,
+                    after_session=suggest if config.rft.enabled else None,
                 )
+            run_status = sandbox.store.load_run_metadata(result.run_id)["status"]
         finally:
             sandbox.store.close()
 
@@ -306,10 +322,10 @@ class WorkbenchWorker:
             "run_id": result.run_id,
             "case_id": result.case_id,
             "sessions_completed": len(result.sessions),
-            "status": "stopped" if should_stop() else "completed",
+            "status": run_status,
         }
 
-        if should_stop():
+        if run_status == "stopped":
             if self.job_manager.mark_stopped_job(job.job_id, job.attempt, self.worker_id, res_dict):
                 self.event_hub.emit(f"job:{job.job_id}", "job_stopped", res_dict)
         else:
@@ -355,7 +371,7 @@ class WorkbenchWorker:
             gateway = self.gateway_factory()
             config = default_config()
             lab = SkillEvolutionLab(self.db_path, config.project_root / "assets/skills/sect")
-            release_ids = self._release_ids(job, lab)
+            release_ids = self._release_ids(job)
             course = CourseManager(self.db_path).get_course(course_id)
             if course.skill_release_id:
                 release = lab.get_release(course.skill_release_id)

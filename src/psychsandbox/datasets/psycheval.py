@@ -25,6 +25,7 @@ from ..domain import (
     SessionStage,
     StaticTraits,
 )
+from ..concurrency import model_concurrency
 from ..skills import SkillRegistry
 from ..therapies import normalize_therapy_id
 from .profile_compiler import (
@@ -1029,15 +1030,16 @@ async def convert_psycheval_extractive(
     revision: str = PSYCHEVAL_REVISION,
     cache_dir: Path | None = None,
     temperature: float = 0.0,
-    concurrency: int = 5,
+    concurrency: int | None = None,
     progress_callback: Callable[[ConversionProgress], None] | None = None,
 ) -> dict[str, Any]:
     """Atomize growth, language features and core demands before conversion."""
 
     from .atomizer import ExtractiveAtomizer
 
-    if isinstance(concurrency, bool) or not isinstance(concurrency, int) or not 1 <= concurrency <= 32:
+    if concurrency is not None and (type(concurrency) is not int or not 1 <= concurrency <= 32):
         raise ValueError("conversion concurrency must be an integer from 1 to 32")
+    concurrency = model_concurrency(concurrency)
     if therapy not in _RAW_THERAPY_MAP:
         raise ValueError(f"Unsupported therapy {therapy!r}")
 

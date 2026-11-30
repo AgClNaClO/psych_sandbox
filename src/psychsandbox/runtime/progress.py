@@ -8,7 +8,7 @@ import time
 PHASE_LABELS = {
     "preparing": "准备实验", "planning": "准备会谈", "generating": "生成对话",
     "scoring": "候选评估", "consolidating": "会后整理", "committed": "会谈已提交",
-    "holistic": "全程督导", "report": "生成报告", "finished": "轨迹已保存",
+    "skill_evolution": "技能提取与对比", "holistic": "全程督导", "report": "生成报告", "finished": "轨迹已保存",
     "failed": "执行中断",
 }
 

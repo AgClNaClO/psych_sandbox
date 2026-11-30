@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import asyncio
 import errno
-import hashlib
-import json
 import os
 import time
 import weakref
@@ -17,34 +15,20 @@ from typing import Any
 from .artifacts import runtime_root
 
 
-DEFAULT_MODEL_CONCURRENCY = 5
 _local_limits: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 current_request: ContextVar[RequestTiming | None] = ContextVar("request_timing", default=None)
 
 
-def model_concurrency() -> int:
-    raw = os.getenv("MODEL_MAX_CONCURRENCY", str(DEFAULT_MODEL_CONCURRENCY))
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise RuntimeError("MODEL_MAX_CONCURRENCY must be an integer from 1 to 32") from exc
-    if not 1 <= value <= 32:
-        raise RuntimeError("MODEL_MAX_CONCURRENCY must be an integer from 1 to 32")
-    return value
-
-
 class RequestSlots:
-    """One pool per project, endpoint and model, including separate workers.
+    """One pool per project across models, endpoints and worker processes.
 
     Locks belong to open handles, so cancellation and process exit release them.
     Credentials are neither stored nor used to split a user's model allowance.
     """
 
-    def __init__(self, endpoint: str, model: str, limit: int):
-        identity = json.dumps([endpoint.rstrip("/").lower(), model.strip().lower()])
-        digest = hashlib.sha256(identity.encode()).hexdigest()[:24]
+    def __init__(self, limit: int):
         project = Path(__file__).resolve().parents[2]
-        self.directory = runtime_root(project) / ".model-request-slots" / digest
+        self.directory = runtime_root(project) / ".model-request-slots" / "shared"
         self.limit = limit
 
     @asynccontextmanager

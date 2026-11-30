@@ -8,6 +8,9 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
+from ..concurrency import model_concurrency
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -1376,9 +1379,7 @@ class SessionSafetyVerdict(StrictModel):
 class RFTConfig(StrictModel):
     enabled: bool = True
     candidates: int = Field(default=3, ge=2, le=32)
-    # ``None`` follows ``candidates`` so a batch never wastes a trailing wave
-    # (three candidates at a fixed budget of two would run as 2 + 1). An
-    # explicit number still caps the concurrent model calls.
+    # Explicit generation and judging limits can further reduce the shared cap.
     concurrency: int | None = Field(default=None, ge=1, le=32)
     judge_concurrency: int | None = Field(default=None, ge=1, le=16)
     candidate_timeout_sec: float = Field(default=1800, gt=0, allow_inf_nan=False)
@@ -1397,15 +1398,13 @@ class RFTConfig(StrictModel):
 
     @property
     def effective_concurrency(self) -> int:
-        """Candidate generations allowed at once; ``None`` follows ``candidates``."""
-        return self.candidates if self.concurrency is None else self.concurrency
+        """Candidate generations allowed at once under the project limit."""
+        return min(self.candidates, model_concurrency(self.concurrency))
 
     @property
     def effective_judge_concurrency(self) -> int:
-        """Candidate sessions scored at once; ``None`` follows ``candidates``."""
-        return (
-            self.candidates if self.judge_concurrency is None else self.judge_concurrency
-        )
+        """Candidate sessions scored at once under the project limit."""
+        return min(self.candidates, model_concurrency(self.judge_concurrency))
 
 
 class RewardSignal(StrictModel):

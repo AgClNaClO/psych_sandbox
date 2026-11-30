@@ -14,11 +14,7 @@ import {
   Database,
 } from 'lucide-react';
 
-interface EvaluationHubProps {
-  observerMode?: boolean;
-}
-
-export const EvaluationHub: React.FC<EvaluationHubProps> = ({ observerMode = false }) => {
+export const EvaluationHub: React.FC = () => {
   const [rows, setRows] = useState<ComparisonRow[]>([]);
   const [audits, setAudits] = useState<ExportAudit[]>([]);
   const [loading, setLoading] = useState(true);
@@ -191,7 +187,7 @@ export const EvaluationHub: React.FC<EvaluationHubProps> = ({ observerMode = fal
               className="btn btn-primary"
               style={{ width: '100%', fontSize: 12, height: 32 }}
               onClick={handleExportSFT}
-              disabled={exportingSFT || observerMode}
+              disabled={exportingSFT}
             >
               <Download size={13} />
               {exportingSFT ? '正在导出并哈希留痕...' : '执行 SFT 合规导出'}
@@ -230,7 +226,7 @@ export const EvaluationHub: React.FC<EvaluationHubProps> = ({ observerMode = fal
               className="btn btn-primary"
               style={{ width: '100%', fontSize: 12, height: 32, background: '#7c3aed', borderColor: '#6d28d9' }}
               onClick={handleExportDPO}
-              disabled={exportingDPO || observerMode}
+              disabled={exportingDPO}
             >
               <Download size={13} />
               {exportingDPO ? '正在配对验证...' : '执行 DPO 偏好对导出'}

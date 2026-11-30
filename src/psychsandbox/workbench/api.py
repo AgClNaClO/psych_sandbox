@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import AsyncGenerator, Literal
 
@@ -27,7 +28,7 @@ from fastapi.staticfiles import StaticFiles
 from ..artifacts import find_run_dir, create_artifact_dir
 from ..config import default_config
 from ..datasets import CaseRepository
-from ..runtime.run_management import RunManager
+from ..runtime.run_management import RunManager, available_run_dir, run_deletion_started
 from ..runtime.storage import SQLiteStore
 from ..therapies import normalize_therapy_id
 from .db import get_db_path, init_db
@@ -41,6 +42,8 @@ from .interactive import (
     VersionConflictError,
 )
 from .job_manager import JobManager
+from .run_skill_suggestions import RunSkillSuggestion, RunSkillSuggestions, SkillReviewConflict, SkillReviewDecision
+from .skill_experiment import readonly
 from .models import (
     CourseCreateRequest,
     CourseResponse,
@@ -90,6 +93,7 @@ def create_app(
     event_hub = get_event_hub(db_path)
     course_mgr = CourseManager(db_path)
     evolution_lab = SkillEvolutionLab(db_path, assets_dir=assets_directory)
+    skill_suggestions = RunSkillSuggestions(evolution_lab, config.project_root)
     exporter = DataExporter(sim_store, workbench_db_path=db_path)
     analytics = ExperimentAnalytics(sim_store, wb_db_path=db_path)
 
@@ -181,6 +185,36 @@ def create_app(
         if not detail:
             raise HTTPException(status_code=404, detail="Run not found")
         return detail
+
+    def skill_review_ready(run_id: str) -> bool:
+        with closing(readonly(Path(sim_store_path))) as conn:
+            row = conn.execute("SELECT status FROM experiment_runs WHERE run_id=?", (run_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="未找到该运行。")
+        return row["status"] == "completed" and not run_deletion_started(trace_directory, run_id)
+
+    @app.get("/api/runs/{run_id}/skill-suggestions", response_model=list[RunSkillSuggestion])
+    def get_skill_suggestions(run_id: str):
+        return skill_suggestions.list(run_id) if skill_review_ready(run_id) else []
+
+    @app.post("/api/runs/{run_id}/skill-suggestions/{session_index}/decision", response_model=RunSkillSuggestion)
+    def decide_skill_suggestion(run_id: str, session_index: int, request: SkillReviewDecision,
+                                suggestion_index: int | None = Query(None, ge=1)):
+        def require_completed():
+            if not skill_review_ready(run_id):
+                raise HTTPException(status_code=409, detail="疗程完整结束后才能审核技能变更。")
+
+        require_completed()
+        try:
+            with available_run_dir(trace_directory, run_id):
+                require_completed()
+                return skill_suggestions.decide(run_id, session_index, request, suggestion_index)
+        except (FileNotFoundError, KeyError) as exc:
+            raise HTTPException(status_code=404, detail="未找到该运行的技能建议。") from exc
+        except (RuntimeError, SkillReviewConflict, EvolutionValidationError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/runs/{run_id}/report", response_class=HTMLResponse)
     def get_run_html_report(run_id: str):

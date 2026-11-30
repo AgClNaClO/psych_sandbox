@@ -28,6 +28,7 @@ _GLOBAL_JOB_EVENTS = f"stream = 'jobs' AND json_extract(payload_json, '$.job_id'
 _WORKBENCH_FILTERS = {
     "jobs": f"job_id IN ({_RUN_JOBS})",
     "job_skill_snapshots": f"job_id IN ({_RUN_JOBS})",
+    "run_skill_suggestions": "run_id = :run_id",
     "events": f"stream IN (SELECT 'job:' || job_id FROM ({_RUN_JOBS})) OR ({_GLOBAL_JOB_EVENTS})",
 }
 
@@ -299,7 +300,7 @@ class RunManager:
                 HAVING sum(CASE WHEN {_GLOBAL_JOB_EVENTS} THEN 1 ELSE 0 END) > 0""",
                 {**params, "now": utc_now()},
             )
-        for table in ("events", "job_skill_snapshots", "jobs"):
+        for table in ("events", "job_skill_snapshots", "run_skill_suggestions", "jobs"):
             if table in tables:
                 db.execute(f"DELETE FROM {table} WHERE {_WORKBENCH_FILTERS[table]}", params)
 

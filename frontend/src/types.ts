@@ -95,6 +95,34 @@ export interface RunDetail {
   config: Record<string, any>;
 }
 
+export interface SuggestedSkill {
+  skill_id: string;
+  name: string;
+  description: string;
+  when_to_use: string;
+  triggers: string[];
+  contraindications: string[];
+  stages: string[];
+}
+
+export type SkillReviewDecision = 'accepted' | 'rejected';
+
+export interface RunSkillSuggestion {
+  suggestion_index: number;
+  session_index: number;
+  winner_index: number;
+  batch_id: string;
+  status: SkillReviewDecision | 'pending' | 'skipped' | 'failed';
+  action: 'append' | 'merge' | 'skip' | null;
+  meta_skill_id: string | null;
+  reason: string;
+  before: SuggestedSkill | null;
+  after: SuggestedSkill | null;
+  evidence: { message_index: number; text: string }[];
+  release_id: string | null;
+  decided_at: string | null;
+}
+
 export interface SimulationJobPayload {
   case_id: string;
   therapy?: string;
@@ -206,42 +234,6 @@ export interface CourseSessionDetail {
   close_steps: CloseStepRecord[];
   active_operation?: OperationRecord | null;
   last_operation?: OperationRecord | null;
-}
-
-export interface SkillRelease {
-  release_id: string;
-  therapy: string;
-  name: string;
-  description: string;
-  tree_hash: string;
-  parent_release_id?: string | null;
-  overlay_skills: Record<string, any>;
-  created_by: string;
-  created_at: string;
-  is_active: boolean;
-}
-
-export interface SkillProposal {
-  proposal_id: string;
-  therapy: string;
-  base_release_id: string;
-  title: string;
-  target_skill_id?: string | null;
-  parent_meta_id: string;
-  stage: string;
-  content: {
-    name: string;
-    description: string;
-    timing: string;
-    triggers: string[];
-    [key: string]: any;
-  };
-  status: 'draft' | 'validated' | 'replayed' | 'simulated' | 'reviewed' | 'approved' | 'rejected' | 'published';
-  justification: string;
-  author: string;
-  validation_summary: Record<string, any>;
-  created_at: string;
-  updated_at: string;
 }
 
 export interface ComparisonRow {

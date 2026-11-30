@@ -21,11 +21,29 @@ _BUSY_TIMEOUT_MS = 5000
 _INIT_ATTEMPTS = 3
 _T = TypeVar("_T")
 
+SUGGESTION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS run_skill_suggestions (
+  run_id TEXT NOT NULL,
+  session_index INTEGER NOT NULL,
+  winner_index INTEGER NOT NULL,
+  batch_id TEXT NOT NULL,
+  therapy TEXT NOT NULL,
+  base_tree_hash TEXT NOT NULL,
+  suggestion_json TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('pending', 'accepted', 'rejected', 'skipped', 'failed')),
+  release_id TEXT REFERENCES skill_releases(release_id),
+  decided_at TEXT,
+  suggestion_index INTEGER NOT NULL DEFAULT 1 CHECK(suggestion_index >= 1),
+  PRIMARY KEY(run_id, session_index, suggestion_index)
+);
+"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS job_skill_snapshots (
   job_id TEXT PRIMARY KEY REFERENCES jobs(job_id),
   release_ids_json TEXT NOT NULL
 );
+""" + SUGGESTION_SCHEMA + """
 CREATE TABLE IF NOT EXISTS expert_reviewers (
   reviewer_id TEXT PRIMARY KEY,
   reviewer_name TEXT NOT NULL,
@@ -302,5 +320,22 @@ def init_db(db_path: Path | str | None = None) -> None:
         # Every statement uses IF NOT EXISTS, so a partially applied schema
         # can be retried when the API and both workers start together.
         _retry_busy(lambda: conn.executescript(SCHEMA))
+        _retry_busy(lambda: _migrate_suggestions(conn))
     finally:
         conn.close()
+
+
+def _migrate_suggestions(conn: sqlite3.Connection) -> None:
+    """Upgrade the original one-row-per-session key while retaining all decisions."""
+    with db_transaction(conn) as cur:
+        columns = [row["name"] for row in cur.execute("PRAGMA table_info(run_skill_suggestions)")]
+        if "suggestion_index" in columns:
+            return
+        cur.execute("ALTER TABLE run_skill_suggestions RENAME TO legacy_run_skill_suggestions")
+        cur.execute(SUGGESTION_SCHEMA)
+        cur.execute("""INSERT INTO run_skill_suggestions
+            (run_id, session_index, winner_index, batch_id, therapy, base_tree_hash,
+             suggestion_json, status, release_id, decided_at)
+            SELECT run_id, session_index, winner_index, batch_id, therapy, base_tree_hash,
+                   suggestion_json, status, release_id, decided_at FROM legacy_run_skill_suggestions""")
+        cur.execute("DROP TABLE legacy_run_skill_suggestions")

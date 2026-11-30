@@ -1,8 +1,6 @@
 # 科研工作台前端
 
-React、TypeScript与Vite构建本地实验界面。主要流程为自动仿真、人工疗程、技能审核、实验比较与导出；API和Worker说明见 [工作台文档](../docs/workbench/README.md)。
-
-本文按 2026-11-10 的界面与服务契约核对。“进化试验”的业务操作受服务端开关控制，独立任务、版本和验证说明见 [试验文档](../docs/workbench/SKILL_EVOLUTION_EXPERIMENT.md)。
+React、TypeScript与Vite构建本地实验界面。主要流程为自动仿真、人工疗程、技能树浏览、实验比较与导出；API和Worker说明见 [工作台文档](../docs/workbench/README.md)。
 
 ```powershell
 npm --prefix frontend ci

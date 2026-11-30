@@ -21,7 +21,7 @@ class ConversionGateway(ModelGateway):
         self.requests.append(dict(payload))
         self.active += 1
         self.peak = max(self.peak, self.active)
-        if self.entered and self.active >= 4:
+        if self.entered and self.active >= 3:
             self.entered.set()
         try:
             await asyncio.sleep(self.delay)

@@ -107,11 +107,23 @@ def test_delete_cleans_only_linked_workbench_jobs_and_events(managed, tmp_path):
         events.emit(f"job:{job.job_id}", "simulation_status", {"job_id": job.job_id})
         with sqlite3.connect(wb) as db:
             db.execute("INSERT INTO job_skill_snapshots VALUES (?, '[]')", (job.job_id,))
+    with sqlite3.connect(wb) as db:
+        db.execute(
+            "INSERT INTO skill_releases VALUES ('rel-keep','cbt','Approved','test','hash',NULL,'{}','operator','2026')"
+        )
+        db.executemany(
+            """INSERT INTO run_skill_suggestions (run_id, session_index, winner_index, batch_id, therapy,
+               base_tree_hash, suggestion_json, status, release_id)
+               VALUES (?,1,1,'batch','cbt','hash','{}','accepted','rel-keep')""",
+            [(TARGET,), (KEEP,)],
+        )
     manager = RunManager(manager.database, manager.artifacts, workbench_database=wb)
 
     preview = manager.preview_delete(TARGET)
     assert preview["case_id"] == "shared-case"
-    assert preview["workbench_records"] == {"jobs": 2, "events": 4, "job_skill_snapshots": 2}
+    assert preview["workbench_records"] == {
+        "jobs": 2, "events": 4, "job_skill_snapshots": 2, "run_skill_suggestions": 1,
+    }
     assert jobs.get_job(original.job_id)
     assert manager.delete(TARGET)["status"] == "completed"
     assert not target.exists()
@@ -123,6 +135,8 @@ def test_delete_cleans_only_linked_workbench_jobs_and_events(managed, tmp_path):
         assert events.emit(f"job:{job.job_id}", "job_failed", {}) is None
     with sqlite3.connect(wb) as db:
         assert db.execute("SELECT job_id FROM job_skill_snapshots").fetchall() == [(keep.job_id,)]
+        assert db.execute("SELECT run_id FROM run_skill_suggestions").fetchall() == [(KEEP,)]
+        assert db.execute("SELECT release_id FROM skill_releases").fetchall() == [("rel-keep",)]
     assert all(n == 0 for n in manager.preview_delete(TARGET)["workbench_records"].values())
     assert [e.payload["job_id"] for e in events.get_events("jobs") if e.type == "job_enqueued"] == [keep.job_id]
     assert events.emit("jobs", "job_enqueued", {"job_id": keep.job_id}).seq > enqueued.seq

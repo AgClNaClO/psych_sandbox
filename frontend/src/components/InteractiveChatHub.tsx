@@ -3,11 +3,7 @@ import { api, isVersionConflict, subscribeSSE } from '../services/api';
 import type { Course, CourseSessionDetail, TherapyDefinition } from '../types';
 import { Send, Plus, AlertCircle, PlayCircle, StopCircle, LogOut } from 'lucide-react';
 
-interface InteractiveChatHubProps {
-  observerMode?: boolean;
-}
-
-export const InteractiveChatHub: React.FC<InteractiveChatHubProps> = ({ observerMode = false }) => {
+export const InteractiveChatHub: React.FC = () => {
   const [courses, setCourses] = useState<Course[]>([]);
   const [selectedCourseId, setSelectedCourseId] = useState<string | null>(null);
   const [courseDetail, setCourseDetail] = useState<Course | null>(null);
@@ -377,7 +373,7 @@ export const InteractiveChatHub: React.FC<InteractiveChatHubProps> = ({ observer
             )}
 
             {sessionDetail?.status === 'close_failed' && courseDetail?.status === 'active' && (
-              <button className="btn btn-primary" onClick={handleCloseSession} disabled={isSending || observerMode}>
+              <button className="btn btn-primary" onClick={handleCloseSession} disabled={isSending}>
                 重试会后整理
               </button>
             )}
@@ -492,9 +488,7 @@ export const InteractiveChatHub: React.FC<InteractiveChatHubProps> = ({ observer
               <textarea
                 className="chat-textarea"
                 placeholder={
-                  observerMode
-                    ? '当前为访客观察者模式，仅供查看对话，不可发送消息'
-                    : courseDetail?.input_mode === 'roleplay'
+                  courseDetail?.input_mode === 'roleplay'
                     ? '以角色身份输入话语...'
                     : '在此输入您想对咨询师说的话 (自然语言输入)...'
                 }
@@ -503,16 +497,16 @@ export const InteractiveChatHub: React.FC<InteractiveChatHubProps> = ({ observer
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
-                    if (!observerMode) handleSendMessage();
+                    handleSendMessage();
                   }
                 }}
-                disabled={isSending || observerMode}
+                disabled={isSending}
               />
               <button
                 className="btn btn-primary"
                 style={{ width: 80, height: 60 }}
                 onClick={handleSendMessage}
-                disabled={isSending || !inputText.trim() || observerMode}
+                disabled={isSending || !inputText.trim()}
               >
                 <Send size={16} />
               </button>

@@ -22,7 +22,7 @@ rft:
   # Candidate selection is on by default; simulate --no-rft disables it.
   enabled: true
   candidates: 3
-  # null 表示与 candidates 相同：3 个候选就同时生成 3 条，不留「2 + 1」的尾轮。
+  # null 使用 .env 中的项目并发上限（默认 3）。
   # 需要限流时再显式填数字（或 simulate --rollout-concurrency / --judge-concurrency）。
   concurrency: null
   judge_concurrency: null

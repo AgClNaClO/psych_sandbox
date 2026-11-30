@@ -66,14 +66,16 @@ def test_default_rft_is_enabled_with_three_candidates(root):
     assert default_config(root).logprob_scoring.enabled is False
 
 
-def test_rft_concurrency_defaults_follow_the_candidate_count(root):
+def test_rft_concurrency_uses_project_limit(root, monkeypatch):
     # An unset budget must not split three candidates into a 2 + 1 wave.
+    monkeypatch.setenv("MODEL_MAX_CONCURRENCY", "3")
+    monkeypatch.setenv("MODEL_CONCURRENCY_ENABLED", "1")
     assert RFTConfig().concurrency is None
     assert RFTConfig().judge_concurrency is None
     assert RFTConfig().effective_concurrency == 3
     assert RFTConfig().effective_judge_concurrency == 3
-    assert RFTConfig(candidates=8).effective_concurrency == 8
-    assert RFTConfig(candidates=8).effective_judge_concurrency == 8
+    assert RFTConfig(candidates=8).effective_concurrency == 3
+    assert RFTConfig(candidates=8).effective_judge_concurrency == 3
     explicit = RFTConfig(candidates=8, concurrency=2, judge_concurrency=1)
     assert explicit.effective_concurrency == 2
     assert explicit.effective_judge_concurrency == 1
@@ -82,6 +84,8 @@ def test_rft_concurrency_defaults_follow_the_candidate_count(root):
     assert project_rft.concurrency is None
     assert project_rft.judge_concurrency is None
     assert project_rft.effective_concurrency == project_rft.candidates
+    monkeypatch.setenv("MODEL_CONCURRENCY_ENABLED", "0")
+    assert explicit.effective_concurrency == explicit.effective_judge_concurrency == 1
 
 
 def test_pytest_keeps_stdlib_temp_and_default_runtime_in_test_session(root, tmp_path):
