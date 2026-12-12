@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { Activity, useState, useEffect } from 'react';
 import { SimulationHub } from './components/SimulationHub';
 import { InteractiveChatHub } from './components/InteractiveChatHub';
 import { SkillLabHub } from './components/SkillLabHub';
@@ -35,7 +35,6 @@ export const App: React.FC = () => {
           <div className="workbench-mark"><Layers size={18} strokeWidth={1.8} /></div>
           <div>
             <div className="workbench-brand-name">PsychSandbox <span>科研工作台</span></div>
-            <p className="workbench-brand-description">心理咨询多智能体仿真平台</p>
           </div>
         </div>
         <nav className="workbench-nav" aria-label="工作台导航">
@@ -47,14 +46,14 @@ export const App: React.FC = () => {
           ))}
         </nav>
         <div className="workbench-header-tools">
-          <div className={`connection-status ${sseConnected ? 'connected' : ''}`} title={`最近事件: ${lastEvent}`}>
+          <div className={`connection-status ${sseConnected ? 'connected' : ''}`} title={`最近事件 · ${lastEvent}`}>
             <span /><span>{sseConnected ? '在线监听' : '连接中'}</span>
           </div>
         </div>
       </header>
       <main className="workbench-main">
-        {activeTab === 'simulation' && <SimulationHub />}
-        {activeTab === 'interactive' && <InteractiveChatHub />}
+        <Activity mode={activeTab === 'simulation' ? 'visible' : 'hidden'}><SimulationHub /></Activity>
+        <Activity mode={activeTab === 'interactive' ? 'visible' : 'hidden'}><InteractiveChatHub /></Activity>
         {activeTab === 'skills' && <SkillLabHub />}
         {activeTab === 'evaluation' && <EvaluationHub />}
       </main>

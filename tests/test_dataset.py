@@ -28,6 +28,9 @@ def test_repository_rejects_stale_processed_without_raw_fallback(tmp_path):
         repository.list()
 
 
+THERAPY_COUNTS = {"bt": 43, "cbt": 148, "het": 50, "pdt": 50, "pmt": 50}
+
+
 def _valid_manifest(root):
     return {
         "profile_schema_version": "4",
@@ -36,7 +39,7 @@ def _valid_manifest(root):
         "atomizer_prompt_version": ATOMIZER_PROMPT_VERSION,
         "atomizer_model": "test-model",
         "conversion_policy_version": CONVERSION_POLICY_VERSION,
-        "therapy_counts": {"bt": 43, "cbt": 148, "het": 50, "pdt": 50, "pmt": 50},
+        "therapy_counts": THERAPY_COUNTS.copy(),
         "therapies": {
             therapy: {
                 "source_digest": _files_digest(sorted(
@@ -44,9 +47,48 @@ def _valid_manifest(root):
                     key=lambda path: int(path.stem),
                 ))
             }
-            for therapy in ("bt", "cbt", "het", "pdt", "pmt")
+            for therapy in THERAPY_COUNTS
         },
     }
+
+
+def test_worker_revalidates_selected_and_changed_rows_without_retaining_profiles(root, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    manifest = _valid_manifest(root)
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    rows = [
+        json.dumps({"case_id": f"psycheval-{code}-{i:03d}"})
+        for code, count in manifest["therapy_counts"].items() for i in range(1, count + 1)
+    ]
+    cases = tmp_path / "all.jsonl"
+    cases.write_text("\n".join(rows), encoding="utf-8")
+    repo = CaseRepository(tmp_path, retain_profiles=False)
+    validated = []
+
+    def validate(line):
+        row = json.loads(line)
+        if row.get("invalid"):
+            raise RuntimeError("changed row failed validation")
+        validated.append(row["case_id"])
+        return SimpleNamespace(**row)
+
+    monkeypatch.setattr(repo, "_validate_case", validate)
+    first = repo.get("psycheval-bt-001")
+    assert len(validated) == 341
+    first.case_id = "mutated"
+    assert repo.get("psycheval-bt-001").case_id == "psycheval-bt-001"
+    assert repo.get("psycheval-pmt-050").case_id == "psycheval-pmt-050"
+    assert validated[341:] == ["psycheval-bt-001", "psycheval-pmt-050"]
+    rows[-1] = json.dumps({"invalid": True})
+    cases.write_text("\n".join(rows), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="changed row"):
+        repo.get("psycheval-bt-001")
+    manifest["therapy_counts"]["bt"] = 42
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="therapy counts"):
+        repo.get("psycheval-bt-001")
 
 
 def test_repository_rejects_hidden_fact_record_even_with_current_manifest(root, tmp_path):
@@ -87,19 +129,12 @@ def test_legacy_data_handler_cannot_create_non_atomic_processed_cache(tmp_path):
 
 @pytest.mark.parametrize(
     ("therapy_code", "expected_count"),
-    [("bt", 43), ("cbt", 148), ("het", 50), ("pdt", 50), ("pmt", 50)],
-)
-def test_bundled_supported_source_counts(root, therapy_code, expected_count):
-    assert len(list((root / "data" / therapy_code).glob("*.json"))) == expected_count
-
-
-@pytest.mark.parametrize(
-    ("therapy_code", "expected_count"),
-    [("bt", 43), ("cbt", 148), ("het", 50), ("pdt", 50), ("pmt", 50)],
+    THERAPY_COUNTS.items(),
 )
 def test_converter_supports_each_therapy(
     root, tmp_path, therapy_code, expected_count
 ):
+    assert len(list((root / "data" / therapy_code).glob("*.json"))) == expected_count
     output = tmp_path / therapy_code
     manifest = convert_psycheval(root, output, therapy=therapy_code)
     assert manifest["therapy"] == therapy_code
@@ -108,37 +143,25 @@ def test_converter_supports_each_therapy(
     assert sum(manifest["split_counts"].values()) == expected_count
 
 
-def test_repository_case_counts_and_ids_are_unique(repository):
-    assert len(repository.list("cbt")) == 148
-    case_ids = [case.case_id for case in repository.list()]
-    assert len(case_ids) == 341
-    assert len(case_ids) == len(set(case_ids))
+def test_repository_ids_are_unique_and_scoped_by_therapy(repository):
+    ids = [case.case_id for case in repository.list()]
+    assert len(ids) == len(set(ids)) == 341
+    for code, count in THERAPY_COUNTS.items():
+        cases = repository.list(code)
+        assert len(cases) == count
+        assert all(case.case_id.startswith(f"psycheval-{code}-") for case in cases)
 
 
-def test_case_sessions_ordered(sample_case):
+def test_case_preserves_reference_sessions_and_plan_order(sample_case):
+    assert sample_case.reference_sessions
     assert [x.session_index for x in sample_case.global_plan] == list(
         range(1, len(sample_case.global_plan) + 1)
     )
 
 
-def test_case_keeps_reference_sessions(sample_case):
-    assert sample_case.reference_sessions
-
-
-def test_split_is_case_deterministic():
-    assert _case_split("psycheval-cbt-001") == _case_split("psycheval-cbt-001")
-
-
-def test_raw_case_ids_are_scoped_by_therapy(repository):
-    ids_by_code = {
-        code: {case.case_id for case in repository.list(code)}
-        for code in ("bt", "cbt", "het", "pdt", "pmt")
-    }
-    for code, case_ids in ids_by_code.items():
-        assert all(case_id.startswith(f"psycheval-{code}-") for case_id in case_ids)
-    for index, code in enumerate(ids_by_code):
-        for other in list(ids_by_code)[index + 1 :]:
-            assert ids_by_code[code].isdisjoint(ids_by_code[other])
+def test_case_split_is_stable():
+    assert _case_split("psycheval-cbt-001") == "train"
+    assert _case_split("psycheval-cbt-005") == "test"
 
 
 @pytest.mark.parametrize(

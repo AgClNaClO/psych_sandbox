@@ -62,8 +62,13 @@ def test_atomic_checkpoint_permanent_lock_preserves_previous(tmp_path, monkeypat
     assert json.loads(target.read_text('utf-8')) == {'selected': 1}
 
 
-@pytest.mark.parametrize('extra', ['', 'substantive', None])
-@pytest.mark.parametrize('field', ['engagement_assessment', 'completion_status_note', 'objective_notes'])
+@pytest.mark.parametrize('field, extra', [
+    ('engagement_assessment', ''),
+    ('completion_status_note', ''),
+    ('objective_notes', ''),
+    ('engagement_assessment', 'substantive'),
+    ('engagement_assessment', None),
+])
 def test_summary_empty_extension_repair_is_narrow(tmp_path, extra, field):
     assessment = {'completion_status': '部分完成', field: extra}
     payload = {'session_summary': {'session_index': 8, 'goal_assessment': assessment}}

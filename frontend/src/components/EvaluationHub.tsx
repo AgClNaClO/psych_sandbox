@@ -1,457 +1,158 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import { useEffect, useState } from 'react';
+import { BarChart2, Download, FileCheck2, RefreshCw, Search, SlidersHorizontal } from 'lucide-react';
 import { api } from '../services/api';
 import type { ComparisonRow, ExportAudit } from '../types';
-import {
-  Download,
-  ShieldCheck,
-  FileCheck,
-  AlertCircle,
-  RefreshCw,
-  Sliders,
-  CheckCircle2,
-  BarChart3,
-  Layers,
-  Database,
-} from 'lucide-react';
+import { compareRuns } from '../utils/comparison';
+import { formatScore, formatTime, normalizeTherapy, statusLabels, statusTone, therapyCodes, therapyNames } from '../utils/display';
+import { Workspace } from './Workspace';
+import './EvaluationHub.css';
 
-export const EvaluationHub: React.FC = () => {
+function Audit({ audit }: { audit: ExportAudit }) {
+  const split = audit.split_info;
+  return <details className="export-audit">
+    <summary><b>{audit.export_type.toUpperCase()} · {audit.row_count} 行</b>　{formatTime(audit.created_at)}</summary>
+    <p>训练 {split.train ?? 0}　验证 {split.val ?? 0}　测试 {split.test ?? 0}</p>
+    <p>{audit.criteria.run_ids?.length ?? '全部'} 次仿真{audit.criteria.include_interactive && '，含已闭环人工会谈'}</p>
+    <p>保存位置</p><code>{audit.output_path}</code>
+    <p>SHA-256</p><code>{audit.sha256}</code>
+    <p>导出编号　{audit.export_id}</p>
+  </details>;
+}
+
+function RunTable({ rows }: { rows: ComparisonRow[] }) {
+  return <div className="comparison-table" role="region" aria-label="实验比较明细" tabIndex={0}>
+    <table>
+      <thead><tr><th>运行编号 / 案例</th><th>流派</th><th>会谈</th><th>模型督导分</th><th>运行状态</th>
+        <th>人工反馈分</th><th>自动仿真分</th><th>平均延迟</th><th>成本</th></tr></thead>
+      <tbody>{rows.map(row => <tr key={row.run_id}>
+        <td><strong>{row.run_id}</strong><small>{row.case_id}</small></td>
+        <td>{normalizeTherapy(row.therapy).toUpperCase()}</td>
+        <td>{row.sessions_completed} 场</td>
+        <td><strong>{formatScore(row.model_supervisor_score, 3)}</strong></td>
+        <td><span className={'tag tag-' + statusTone(row.status)}>{statusLabels[row.status] ?? row.status}</span></td>
+        <td>{formatScore(row.human_feedback_score, 3)}</td>
+        <td>{formatScore(row.auto_sim_score, 3)}</td>
+        <td>{row.latency_sec_avg == null ? '—' : row.latency_sec_avg.toFixed(1) + ' 秒'}</td>
+        <td>{row.cost_estimate_cny == null ? '—' : '¥' + row.cost_estimate_cny.toFixed(2)}</td>
+      </tr>)}</tbody>
+    </table>
+  </div>;
+}
+
+export function EvaluationHub() {
   const [rows, setRows] = useState<ComparisonRow[]>([]);
   const [audits, setAudits] = useState<ExportAudit[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  // 筛选与表单
-  const [selectedTherapy, setSelectedTherapy] = useState<string>('all');
-  const [sftFilename, setSftFilename] = useState<string>('sft_export_v1.jsonl');
-  const [includeInteractiveSFT, setIncludeInteractiveSFT] = useState<boolean>(false);
-  const [dpoFilename, setDpoFilename] = useState<string>('dpo_pairs_v1.jsonl');
-
-  const [exportingSFT, setExportingSFT] = useState(false);
-  const [exportingDPO, setExportingDPO] = useState(false);
-  const [lastAuditResult, setLastAuditResult] = useState<ExportAudit | null>(null);
-
-  const fetchData = useCallback(() => {
-    return Promise.all([
-      api.getComparisons(),
-      api.getExportAudits(),
-    ]).then(([compData, auditData]) => {
-      setRows(compData);
-      setAudits(auditData);
-    }).catch((err: Error) => {
-      setError(err.message || '加载评测与导出数据失败');
-    }).finally(() => {
-      setLoading(false);
-    });
-  }, []);
+  const [retry, setRetry] = useState(0);
+  const [loadError, setLoadError] = useState('');
+  const [therapy, setTherapy] = useState('');
+  const [status, setStatus] = useState('');
+  const [search, setSearch] = useState('');
+  const [files, setFiles] = useState({ sft: 'sft_export_v1.jsonl', dpo: 'dpo_pairs_v1.jsonl' });
+  const [includeHuman, setIncludeHuman] = useState(false);
+  const [exporting, setExporting] = useState('');
+  const [exportError, setExportError] = useState('');
+  const [lastExport, setLastExport] = useState<ExportAudit | null>(null);
+  const { visible, runIds, n, mean, std, failed } = compareRuns(rows, therapy, status, search);
 
   useEffect(() => {
-    fetchData();
-  }, [fetchData]);
+    let active = true;
+    Promise.all([api.getComparisons(), api.getExportAudits()]).then(([data, history]) => {
+      if (active) { setRows(data); setAudits(history); }
+    }).catch((error: Error) => { if (active) setLoadError(error.message); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [retry]);
 
-  const handleExportSFT = async () => {
-    setExportingSFT(true);
-    setError(null);
+  async function exportData(kind: 'sft' | 'dpo') {
+    if (exporting || loading || loadError) return;
+    setExporting(kind);
+    setExportError('');
+    setLastExport(null);
     try {
-      const audit = await api.exportSFT({
-        output_filename: sftFilename,
-        include_interactive: includeInteractiveSFT,
-      });
-      setLastAuditResult(audit);
-      fetchData();
-    } catch (err: any) {
-      setError(`SFT 导出失败: ${err.message}`);
+      const scope = { run_ids: runIds, output_filename: files[kind].trim() };
+      const audit = kind === 'sft'
+        ? await api.exportSFT({ ...scope, include_interactive: includeHuman })
+        : await api.exportDPO(scope);
+      setLastExport(audit);
+      setAudits(prev => [audit, ...prev]);
+    } catch (error) {
+      setExportError((error as Error).message);
     } finally {
-      setExportingSFT(false);
+      setExporting('');
     }
-  };
+  }
 
-  const handleExportDPO = async () => {
-    setExportingDPO(true);
-    setError(null);
-    try {
-      const audit = await api.exportDPO({
-        output_filename: dpoFilename,
-      });
-      setLastAuditResult(audit);
-      fetchData();
-    } catch (err: any) {
-      setError(`DPO 导出失败: ${err.message}`);
-    } finally {
-      setExportingDPO(false);
-    }
-  };
-
-  const filteredRows = rows.filter((r) => {
-    if (selectedTherapy !== 'all' && r.therapy !== selectedTherapy) return false;
-    return true;
-  });
-
-  // 计算指标统计
-  const validScores = filteredRows
-    .map((r) => r.model_supervisor_score)
-    .filter((s): s is number => s !== null && s !== undefined);
-  const n = validScores.length;
-  const avgScore = n > 0 ? validScores.reduce((a, b) => a + b, 0) / n : null;
-  const variance =
-    n > 1
-      ? validScores.reduce((acc, v) => acc + Math.pow(v - (avgScore || 0), 2), 0) / (n - 1)
-      : null;
-  const std = variance !== null ? Math.sqrt(variance) : null;
-  const failedCount = filteredRows.filter((r) => r.status === 'failed').length;
-  const failureRate = filteredRows.length > 0 ? (failedCount / filteredRows.length) * 100 : 0;
-
-  return (
-    <div className="three-column-container">
-      {/* 左栏：控制台与合规导出 */}
-      <div className="column-left">
-        <div className="column-header">
-          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <Sliders size={15} /> 评测控制与导出
-          </span>
-          <button
-            className="btn btn-secondary"
-            style={{ padding: '3px 8px', height: 26, fontSize: 11 }}
-            onClick={() => { setLoading(true); setError(null); fetchData(); }}
-            disabled={loading}
-            title="刷新数据"
-          >
-            <RefreshCw size={12} className={loading ? 'animate-spin' : ''} />
+  return <Workspace className="evaluation-workspace" labels={['筛选与导出', '实验比较', '导出记录']}>
+    <aside className="column-left">
+      <div className="column-header"><h2><SlidersHorizontal size={16} />筛选与导出</h2></div>
+      <div className="column-body">
+        <label className="wb-field">咨询流派
+          <select value={therapy} onChange={e => setTherapy(e.target.value)}>
+            <option value="">全部流派</option>
+            {Object.entries(therapyCodes).map(([id, code]) =>
+              <option key={id} value={id}>{code.toUpperCase()} · {therapyNames[code]}</option>)}
+          </select>
+        </label>
+        <label className="wb-field">运行状态
+          <select value={status} onChange={e => setStatus(e.target.value)}>
+            <option value="">全部状态</option>
+            {[...new Set(rows.map(row => row.status))].map(id =>
+              <option value={id} key={id}>{statusLabels[id] ?? id}</option>)}
+          </select>
+        </label>
+        <label className="search-field"><Search size={14} /><input type="search" placeholder="搜索运行编号或案例"
+          aria-label="搜索运行编号或案例" value={search} onChange={e => setSearch(e.target.value)} /></label>
+        <div className="export-scope">导出范围为当前筛选的 <b>{visible.length}</b> 次仿真。原文未经自动脱敏。</div>
+        {(['sft', 'dpo'] as const).map(kind => <form className="export-form" key={kind}
+          onSubmit={event => { event.preventDefault(); void exportData(kind); }}>
+          <h3>{kind === 'sft' ? 'SFT 训练集' : 'DPO 偏好对'}</h3>
+          <label className="wb-field">输出文件名
+            <input required value={files[kind]} aria-label={kind.toUpperCase() + ' 文件名'}
+              onChange={e => setFiles({ ...files, [kind]: e.target.value })} />
+          </label>
+          {kind === 'sft' ? <label className="check-field"><input type="checkbox" checked={includeHuman}
+            onChange={e => setIncludeHuman(e.target.checked)} />另含全部流派已闭环的人工会谈</label>
+            : <p className="help-text">仅配对同一批次中符合安全要求且能对齐的 RFT 候选。</p>}
+          <button className="btn btn-secondary" disabled={!!exporting || loading || !!loadError ||
+            (!runIds.length && !(kind === 'sft' && includeHuman))}>
+            <Download size={15} />{exporting === kind ? '正在导出…' : '导出 ' + kind.toUpperCase()}
           </button>
-        </div>
-
-        <div className="column-body" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          {/* 流派过滤 */}
-          <div>
-            <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-main)', display: 'block', marginBottom: 6 }}>
-              流派对比筛选
-            </label>
-            <select
-              style={{
-                width: '100%',
-                padding: '6px 10px',
-                fontSize: 13,
-                border: '1px solid var(--border-color)',
-                borderRadius: 'var(--radius-md)',
-                background: '#fff',
-                outline: 'none',
-              }}
-              value={selectedTherapy}
-              onChange={(e) => setSelectedTherapy(e.target.value)}
-            >
-              <option value="all">全部流派 (BT, CBT, HET, PDT, PMT)</option>
-              <option value="behavioral">行为治疗 (BT)</option>
-              <option value="cbt">认知行为 (CBT)</option>
-              <option value="humanistic_existential">人本存在 (HET)</option>
-              <option value="psychodynamic">精神动力 (PDT)</option>
-              <option value="postmodern">后现代叙事 (PMT)</option>
-            </select>
-          </div>
-
-          {/* SFT 数据集导出卡片 */}
-          <div style={{ background: '#fff', border: '1px solid var(--border-color)', borderRadius: 8, padding: 12, boxShadow: '0 1px 2px rgba(0,0,0,0.03)' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6, fontWeight: 600, fontSize: 13, color: 'var(--primary)' }}>
-              <Database size={15} />
-              <span>SFT 训练集规范导出</span>
-            </div>
-            <p style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 8, lineHeight: 1.4 }}>
-              严格仅导出受控合法上下文、结构化规划、记忆证据与安全门控的正式轨迹。
-            </p>
-            <div style={{ marginBottom: 8 }}>
-              <label style={{ fontSize: 11, fontWeight: 500, color: 'var(--text-muted)', display: 'block', marginBottom: 4 }}>
-                输出文件名 (.jsonl)
-              </label>
-              <input
-                type="text"
-                style={{
-                  width: '100%',
-                  padding: '6px 8px',
-                  fontSize: 12,
-                  border: '1px solid var(--border-color)',
-                  borderRadius: 4,
-                  outline: 'none',
-                }}
-                value={sftFilename}
-                onChange={(e) => setSftFilename(e.target.value)}
-                placeholder="sft_output.jsonl"
-              />
-            </div>
-            <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--text-muted)', marginBottom: 10, cursor: 'pointer' }}>
-              <input
-                type="checkbox"
-                checked={includeInteractiveSFT}
-                onChange={(e) => setIncludeInteractiveSFT(e.target.checked)}
-              />
-              <span>包含已完成的人工会谈 (默认排除隔离)</span>
-            </label>
-            <button
-              className="btn btn-primary"
-              style={{ width: '100%', fontSize: 12, height: 32 }}
-              onClick={handleExportSFT}
-              disabled={exportingSFT}
-            >
-              <Download size={13} />
-              {exportingSFT ? '正在导出并哈希留痕...' : '执行 SFT 合规导出'}
-            </button>
-          </div>
-
-          {/* DPO 偏好对导出卡片 */}
-          <div style={{ background: '#fff', border: '1px solid var(--border-color)', borderRadius: 8, padding: 12, boxShadow: '0 1px 2px rgba(0,0,0,0.03)' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6, fontWeight: 600, fontSize: 13, color: '#7c3aed' }}>
-              <Layers size={15} />
-              <span>DPO 偏好对合规导出</span>
-            </div>
-            <p style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 8, lineHeight: 1.4 }}>
-              严格限制为同一 RFT 批次与相同提示上下文配对；杜绝跨轨迹末句伪负例。
-            </p>
-            <div style={{ marginBottom: 8 }}>
-              <label style={{ fontSize: 11, fontWeight: 500, color: 'var(--text-muted)', display: 'block', marginBottom: 4 }}>
-                输出文件名 (.jsonl)
-              </label>
-              <input
-                type="text"
-                style={{
-                  width: '100%',
-                  padding: '6px 8px',
-                  fontSize: 12,
-                  border: '1px solid var(--border-color)',
-                  borderRadius: 4,
-                  outline: 'none',
-                }}
-                value={dpoFilename}
-                onChange={(e) => setDpoFilename(e.target.value)}
-                placeholder="dpo_pairs.jsonl"
-              />
-            </div>
-            <button
-              className="btn btn-primary"
-              style={{ width: '100%', fontSize: 12, height: 32, background: '#7c3aed', borderColor: '#6d28d9' }}
-              onClick={handleExportDPO}
-              disabled={exportingDPO}
-            >
-              <Download size={13} />
-              {exportingDPO ? '正在配对验证...' : '执行 DPO 偏好对导出'}
-            </button>
-          </div>
-
-          {/* 科研合规准则 */}
-          <div style={{ background: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: 8, padding: 10, fontSize: 11, color: '#0369a1' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontWeight: 600, marginBottom: 4 }}>
-              <ShieldCheck size={14} />
-              <span>科研防污染准则</span>
-            </div>
-            <ul style={{ paddingLeft: 16, margin: 0, lineHeight: 1.5 }}>
-              <li>同案例全部候选分配至同一划分 (Train/Val/Test)</li>
-              <li>人工数据物理隔离，默认严禁混入训练集</li>
-              <li>缺少真实用量与评定标为未知，杜绝虚假填零</li>
-            </ul>
-          </div>
-        </div>
+        </form>)}
+        {exportError && <div className="sim-error" role="alert">{exportError}</div>}
+        {lastExport && <div className="export-scope" role="status">已导出 {lastExport.row_count} 行至 <code>{lastExport.output_path}</code></div>}
       </div>
-
-      {/* 中栏：多源实验评测对比大盘 */}
-      <div className="column-center">
-        <div className="column-header" style={{ justifyContent: 'space-between' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <BarChart3 size={16} color="var(--primary)" />
-            <span>多源实验评测对比大盘</span>
-          </div>
-          <span className="tag tag-info" style={{ fontSize: 11 }}>
-            已收录 {filteredRows.length} 条实验运行
-          </span>
-        </div>
-
-        <div className="column-body">
-          {error && (
-            <div style={{ background: '#fee2e2', border: '1px solid #f87171', color: '#b91c1c', padding: '8px 12px', borderRadius: 6, marginBottom: 12, fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}>
-              <AlertCircle size={15} />
-              <span>{error}</span>
-            </div>
-          )}
-
-          {/* 4 张统计卡片 */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 12, marginBottom: 16 }}>
-            <div style={{ background: '#fff', padding: '12px 14px', borderRadius: 8, border: '1px solid var(--border-color)', boxShadow: '0 1px 2px rgba(0,0,0,0.03)' }}>
-              <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>实验运行总数</div>
-              <div style={{ fontSize: 24, fontWeight: 700, color: 'var(--text-main)', marginTop: 2 }}>{filteredRows.length}</div>
-              <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 2 }}>各流派仿真与交互运行</div>
-            </div>
-
-            <div style={{ background: '#fff', padding: '12px 14px', borderRadius: 8, border: '1px solid var(--border-color)', boxShadow: '0 1px 2px rgba(0,0,0,0.03)' }}>
-              <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>整体督导评分均值</div>
-              <div style={{ fontSize: 24, fontWeight: 700, color: 'var(--primary)', marginTop: 2 }}>
-                {avgScore !== null ? avgScore.toFixed(3) : '-'}
-              </div>
-              <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 2 }}>
-                基于 {n} 个完成整体评估的轨迹
-              </div>
-            </div>
-
-            <div style={{ background: '#fff', padding: '12px 14px', borderRadius: 8, border: '1px solid var(--border-color)', boxShadow: '0 1px 2px rgba(0,0,0,0.03)' }}>
-              <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>评分标准差 / 不确定性</div>
-              <div style={{ fontSize: 18, fontWeight: 600, color: '#0f766e', marginTop: 6 }}>
-                {std !== null ? `± ${std.toFixed(3)}` : n === 1 ? '无法估计方差 (n=1)' : '-'}
-              </div>
-              <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 2 }}>
-                {n < 2 ? '样本量受限时如实注明' : '无偏样本方差估算'}
-              </div>
-            </div>
-
-            <div style={{ background: '#fff', padding: '12px 14px', borderRadius: 8, border: '1px solid var(--border-color)', boxShadow: '0 1px 2px rgba(0,0,0,0.03)' }}>
-              <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>实验异常 / 失败率</div>
-              <div style={{ fontSize: 24, fontWeight: 700, color: failureRate > 0 ? 'var(--danger)' : 'var(--success)', marginTop: 2 }}>
-                {failureRate.toFixed(1)}%
-              </div>
-              <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 2 }}>
-                网络异常或安全门控拦截
-              </div>
-            </div>
-          </div>
-
-          {/* 核心对比表格 */}
-          <div style={{ background: '#fff', borderRadius: 8, border: '1px solid var(--border-color)', overflow: 'hidden', boxShadow: '0 1px 2px rgba(0,0,0,0.03)' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
-              <thead>
-                <tr style={{ background: '#f8fafc', borderBottom: '1px solid var(--border-color)', color: 'var(--text-muted)', textAlign: 'left' }}>
-                  <th style={{ padding: '10px 12px', fontWeight: 600 }}>运行编号 / 案例</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 600 }}>流派</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 600 }}>会谈数</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 600 }}>模型督导分</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 600 }}>人工反馈分</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 600 }}>自动仿真分</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 600 }}>延迟 / 成本</th>
-                  <th style={{ padding: '10px 12px', fontWeight: 600 }}>运行状态</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredRows.length === 0 ? (
-                  <tr>
-                    <td colSpan={8} style={{ padding: '40px', textAlign: 'center', color: 'var(--text-muted)' }}>
-                      暂无实验对比记录
-                    </td>
-                  </tr>
-                ) : (
-                  filteredRows.map((r) => (
-                    <tr
-                      key={r.run_id}
-                      style={{ borderBottom: '1px solid var(--border-color)', transition: 'background-color 0.15s' }}
-                      onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = '#f8fafc')}
-                      onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
-                    >
-                      <td style={{ padding: '10px 12px' }}>
-                        <div style={{ fontWeight: 600, color: 'var(--text-main)', fontFamily: 'monospace' }}>{r.run_id}</div>
-                        <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>案例: {r.case_id}</div>
-                      </td>
-                      <td style={{ padding: '10px 12px' }}>
-                        <span className="tag tag-neutral">{r.therapy.toUpperCase()}</span>
-                      </td>
-                      <td style={{ padding: '10px 12px', fontWeight: 500 }}>{r.sessions_completed} 场</td>
-                      <td style={{ padding: '10px 12px', fontWeight: 600, color: r.model_supervisor_score !== null ? 'var(--primary)' : 'var(--text-muted)' }}>
-                        {r.model_supervisor_score !== null ? r.model_supervisor_score.toFixed(3) : '-'}
-                      </td>
-                      <td style={{ padding: '10px 12px', color: r.human_feedback_score !== null ? 'var(--success)' : 'var(--text-muted)' }}>
-                        {r.human_feedback_score !== null ? r.human_feedback_score.toFixed(3) : '待专家评定'}
-                      </td>
-                      <td style={{ padding: '10px 12px', color: r.auto_sim_score !== null ? '#7c3aed' : 'var(--text-muted)' }}>
-                        {r.auto_sim_score !== null ? r.auto_sim_score.toFixed(3) : '-'}
-                      </td>
-                      <td style={{ padding: '10px 12px', fontSize: 11, color: 'var(--text-muted)' }}>
-                        <div>{r.latency_sec_avg !== null ? `${r.latency_sec_avg.toFixed(1)}s` : '未知'}</div>
-                        <div style={{ color: '#94a3b8' }}>{r.cost_estimate_cny !== null ? `¥${r.cost_estimate_cny.toFixed(2)}` : '未知'}</div>
-                      </td>
-                      <td style={{ padding: '10px 12px' }}>
-                        <span
-                          className={`tag tag-${
-                            r.status === 'completed'
-                              ? 'success'
-                              : r.status === 'failed'
-                              ? 'danger'
-                              : 'warning'
-                          }`}
-                        >
-                          {r.status}
-                        </span>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
+    </aside>
+    <section className="column-center">
+      <div className="column-header"><h2><BarChart2 size={17} />实验比较</h2>
+        <button className="btn btn-secondary" onClick={() => { setLoading(true); setLoadError(''); setRetry(n => n + 1); }} disabled={loading || !!exporting}>
+          <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />刷新数据
+        </button>
       </div>
-
-      {/* 右栏：导出审计与数据溯源 */}
-      <div className="column-right">
-        <div className="column-header">
-          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            <FileCheck size={15} color="var(--success)" /> 导出审计与溯源留痕
-          </span>
-          <span className="tag tag-neutral" style={{ fontSize: 11 }}>{audits.length} 项</span>
-        </div>
-
-        <div className="column-body">
-          {/* 最近一次导出结果提示 */}
-          {lastAuditResult && (
-            <div style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: 8, padding: 12, marginBottom: 14 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#16a34a', fontWeight: 600, fontSize: 12, marginBottom: 6 }}>
-                <CheckCircle2 size={15} />
-                <span>导出成功已登记留痕</span>
-              </div>
-              <div style={{ fontSize: 11, color: 'var(--text-main)', display: 'flex', flexDirection: 'column', gap: 3 }}>
-                <div>编号: <strong>{lastAuditResult.export_id}</strong></div>
-                <div>行数: <strong>{lastAuditResult.row_count}</strong> 样本</div>
-                <div>
-                  划分: 训练 {lastAuditResult.split_info.train || 0} / 验证 {lastAuditResult.split_info.val || 0} / 测试 {lastAuditResult.split_info.test || 0}
-                </div>
-                <div style={{ wordBreak: 'break-all', marginTop: 4, fontFamily: 'monospace', fontSize: 10, color: 'var(--text-muted)' }}>
-                  SHA256: {lastAuditResult.sha256}
-                </div>
-              </div>
+      <div className="column-body">
+        {loadError ? <div role="alert" className="sim-error">{loadError}</div>
+          : loading ? <p role="status">正在读取评测数据…</p> : <>
+            <div className="study-stats">
+              <div>整体督导均值<strong>{formatScore(mean, 3)}</strong><small>{n} 次有效评分</small></div>
+              <div>样本标准差<strong>{formatScore(std, 3)}</strong><small>{n < 2 ? '至少需要 2 次评分' : '基于有效评分'}</small></div>
+              <div>运行失败率<strong>{visible.length ? (failed / visible.length * 100).toFixed(1) + '%' : '—'}</strong>
+                <small>{failed} / {visible.length} 次运行</small></div>
             </div>
-          )}
-
-          <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-muted)', marginBottom: 10 }}>
-            历史合规导出台账 ({audits.length})
-          </div>
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {audits.length === 0 ? (
-              <div style={{ textAlign: 'center', padding: 30, color: 'var(--text-muted)', fontSize: 12, background: 'var(--bg-subtle)', borderRadius: 6 }}>
-                暂无历史导出审计记录
-              </div>
-            ) : (
-              audits.map((a) => (
-                <div
-                  key={a.export_id}
-                  style={{
-                    background: '#fff',
-                    border: '1px solid var(--border-color)',
-                    borderRadius: 6,
-                    padding: 10,
-                    boxShadow: '0 1px 2px rgba(0,0,0,0.02)',
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
-                    <span className={`tag tag-${a.export_type === 'sft' ? 'info' : 'warning'}`} style={{ fontSize: 10 }}>
-                      {a.export_type.toUpperCase()}
-                    </span>
-                    <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>{a.created_at.slice(0, 16)}</span>
-                  </div>
-                  <div style={{ fontSize: 12, color: 'var(--text-main)', fontWeight: 600, wordBreak: 'break-all', margin: '4px 0' }}>
-                    {a.output_path.split(/[\\/]/).pop()}
-                  </div>
-                  <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                    样本量: {a.row_count} 行 (训练 {a.split_info.train || 0} / 验证 {a.split_info.val || 0} / 测试 {a.split_info.test || 0})
-                  </div>
-                  <div style={{ fontSize: 10, color: '#94a3b8', fontFamily: 'monospace', wordBreak: 'break-all', marginTop: 4 }}>
-                    Hash: {a.sha256.slice(0, 24)}...
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-        </div>
+            {visible.length ? <>
+              <h3>运行明细　<span className="count-badge">{visible.length}</span></h3>
+              <RunTable rows={visible} />
+              <p className="help-text">“—” 表示缺少观测。零分计入统计。横向滚动可查看人工反馈、延迟和成本。</p>
+            </> : <div className="wb-empty"><BarChart2 size={28} />{rows.length ? '没有符合筛选条件的实验。' : '暂无实验数据。'}
+              {!!rows.length && <button className="btn btn-secondary" onClick={() => { setSearch(''); setTherapy(''); setStatus(''); }}>清除筛选</button>}</div>}
+          </>}
       </div>
-    </div>
-  );
-};
+    </section>
+    <aside className="column-right">
+      <div className="column-header"><h2><FileCheck2 size={17} />导出记录</h2><span className="count-badge">{audits.length}</span></div>
+      <div className="column-body">
+        {!audits.length && !loading && !loadError && <p>导出后可在这里查看文件位置、样本划分和 SHA-256 校验值。</p>}
+        {audits.map(audit => <Audit key={audit.export_id} audit={audit} />)}
+      </div>
+    </aside>
+  </Workspace>;
+}

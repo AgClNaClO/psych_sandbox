@@ -127,10 +127,27 @@ async def test_web_controls_change_real_sessions_and_publish_html(root, tmp_path
         assert report.status_code == 200
         assert '<html' in report.text
         assert any(run['run_id'] == job.run_id and run['has_html_report'] for run in client.get('/api/runs').json())
-        assert client.get(f'/api/runs/{job.run_id}').json()['requested_sessions'] == 2
+        endpoint = f'/api/runs/{job.run_id}'
+        full = client.get(endpoint).json()
+        replay = client.get(endpoint, params={'include_rollouts': False}).json()
+        assert full['requested_sessions'] == 2
+        assert replay == {**full, 'rft_batches': []}
+        assert len(full['rft_batches']) == (2 if rft else 0)
+        for batch, session in zip(full['rft_batches'], full['sessions']):
+            assert session['winner_index'] == batch['selection']['winner_index']
+            for candidate in batch['candidates']:
+                assert candidate['status'] == candidate['summary']['status']
+                assert candidate['total_reward'] == candidate['summary']['reward']['total']
+            assert any(candidate['safety_passed'] for candidate in batch['candidates'])
+        if rft:
+            # Exercise both empty filters once against a populated run with candidates.
+            for kind in ('sft', 'dpo'):
+                empty = client.post(f'/api/exports/{kind}', json={'run_ids': []})
+                assert empty.status_code == 200 and empty.json()['row_count'] == 0
         # A fresh page can find the completed job and replay persisted progress.
         assert client.get('/api/jobs?lane=long').json()[0]['job_id'] == job.job_id
         events = worker.event_hub.get_events(f'job:{job.job_id}')
+        assert job.event_seq == events[-1].seq
         assert any(event.type == 'simulation_progress' for event in events)
         assert events[-1].type == 'job_succeeded'
         snapshot = client.get(f'/api/jobs/{job.job_id}').json()['progress']

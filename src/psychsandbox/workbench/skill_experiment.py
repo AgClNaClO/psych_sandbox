@@ -546,7 +546,6 @@ async def fixed_context(doc: dict, request: JobRequest, gateway, config, progres
 
 async def independent_simulation(doc: dict, request: JobRequest, gateway, config, directory: Path, progress) -> dict:
     from ..runtime import CounselingSandbox
-    from ..skills import SkillCatalog
     from .projections import get_run_detail
     results = {}
     for label, number in (("baseline", 0), ("experimental", request.version)):
@@ -559,14 +558,11 @@ async def independent_simulation(doc: dict, request: JobRequest, gateway, config
                       session_turn_limits=[], seed=request.seed)
         # RFT and clinical scoring retain the current configured semantics.
         isolated = type(config).model_validate(values)
-        sandbox = CounselingSandbox(isolated, gateway=gateway)
-        sandbox.registry = experiment_registry(doc, number)
-        sandbox.skill_catalog = SkillCatalog(sandbox.registry)
-        sandbox.counselor.skill_catalog = sandbox.skill_catalog
+        sandbox = CounselingSandbox(isolated, gateway=gateway, registry=experiment_registry(doc, number))
         try:
             result = await sandbox.run_case(doc["source"]["case_id"], therapy=doc["therapy"],
                                             session_count=request.sessions, seed=request.seed,
-                                            progress_callback=lambda text: progress(f"{label}: {text}"))
+                                            progress_callback=lambda text, label=label: progress(f"{label}: {text}"))
             projection = get_run_detail(sandbox.store, isolated.trace_dir, result.run_id)
             results[label] = projection.model_dump(mode="json")
         finally:

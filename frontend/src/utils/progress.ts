@@ -1,3 +1,4 @@
+import { jobRunId } from './simulation.ts';
 import type { JobItem, RunDetail, SimulationProgress } from '../types.ts';
 
 export const phaseLabels: Record<string, string> = {
@@ -12,12 +13,20 @@ export function newerProgress(a?: SimulationProgress | null, b?: SimulationProgr
   return b.attempt > a.attempt || (b.attempt === a.attempt && b.revision > a.revision) ? b : a;
 }
 
+export function currentStatus(job?: JobItem, run?: Pick<RunDetail, 'run_id' | 'status'> | null) {
+  const status = !job || run?.run_id === jobRunId(job) ? run?.status : undefined;
+  // A task may already have started while the stored run still describes the
+  // previous attempt. A safety hold remains visible even after job success.
+  if (status === 'safety_hold' || job?.result?.status === 'safety_hold') return 'safety_hold';
+  return job?.status ?? status;
+}
+
 export function progressView(job?: JobItem, run?: RunDetail | null, live?: SimulationProgress | null) {
-  const runId = job?.run_id ?? job?.result?.run_id;
+  const runId = job && jobRunId(job);
   const relatedRun = !job || run?.run_id === runId ? run : null;
   const latest = newerProgress(job?.progress, live);
   const progress = latest && (!job || latest.attempt >= job.attempt) ? latest : null;
-  const status = relatedRun?.status === 'safety_hold' ? 'safety_hold' : job?.status ?? relatedRun?.status ?? 'queued';
+  const status = currentStatus(job, relatedRun) ?? 'queued';
   const running = status === 'running' || status === 'queued';
   const total = progress?.sessions_total ?? job?.payload.session_count ?? relatedRun?.requested_sessions ?? null;
   const completed = Math.max(progress?.sessions_completed ?? 0, relatedRun?.sessions.length ?? 0, job?.result?.sessions_completed ?? 0);

@@ -8,11 +8,30 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from typing import Any, AsyncGenerator
 
 from .db import db_transaction, get_connection
 from .models import WorkbenchEvent
 from ..domain import utc_now
+
+
+def append_event(
+    cur: sqlite3.Cursor, stream: str, event_type: str, payload: dict[str, Any], schema_version: int = 1,
+) -> WorkbenchEvent:
+    """Append in the caller's write transaction so a snapshot cannot miss a state change."""
+    seq = cur.execute(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE stream = ?", (stream,),
+    ).fetchone()[0]
+    now = utc_now()
+    cur.execute(
+        """INSERT INTO events (stream, seq, type, schema_version, payload_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (stream, seq, event_type, schema_version, json.dumps(payload, ensure_ascii=False), now),
+    )
+    return WorkbenchEvent(
+        stream=stream, seq=seq, type=event_type, schema_version=schema_version, payload=payload, created_at=now,
+    )
 
 
 class EventHub:
@@ -45,31 +64,9 @@ class EventHub:
                     job_id = stream.removeprefix("job:") if stream.startswith("job:") else payload["job_id"]
                     if cur.execute("SELECT 1 FROM jobs WHERE job_id = ?", (job_id,)).fetchone() is None:
                         return None
-                cur.execute(
-                    "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM events WHERE stream = ?",
-                    (stream,),
-                )
-                next_seq = cur.fetchone()["next_seq"]
-                now = utc_now()
-                payload_str = json.dumps(payload, ensure_ascii=False)
-                cur.execute(
-                    """INSERT INTO events
-                    (stream, seq, type, schema_version, payload_json, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)""",
-                    (stream, next_seq, event_type, schema_version, payload_str, now),
-                )
-                event = WorkbenchEvent(
-                    stream=stream,
-                    seq=next_seq,
-                    type=event_type,
-                    schema_version=schema_version,
-                    payload=payload,
-                    created_at=now,
-                )
+                return append_event(cur, stream, event_type, payload, schema_version)
         finally:
             conn.close()
-
-        return event
 
     def get_events(
         self, stream: str, after_seq: int = 0, limit: int = 200

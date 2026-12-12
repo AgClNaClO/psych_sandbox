@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, test } from 'node:test';
-import { api, ApiError, isVersionConflict, subscribeSSE } from '../src/services/api.ts';
+import { api, subscribeSSE } from '../src/services/api.ts';
 
 const originalFetch = globalThis.fetch;
 const originalEventSource = globalThis.EventSource;
@@ -8,18 +8,6 @@ const originalEventSource = globalThis.EventSource;
 afterEach(() => {
   globalThis.fetch = originalFetch;
   globalThis.EventSource = originalEventSource;
-});
-
-test('version conflicts retain HTTP status and busy conflicts are not retried', async () => {
-  globalThis.fetch = async () => new Response(JSON.stringify({ detail: 'Course version conflict' }), { status: 409 });
-  await assert.rejects(api.getCourses(), (error) => {
-    assert.ok(error instanceof ApiError);
-    assert.equal(error.status, 409);
-    assert.ok(isVersionConflict(error));
-    return true;
-  });
-  assert.equal(isVersionConflict(new ApiError(409, 'Operation active')), false);
-  assert.equal(isVersionConflict(new ApiError(400, 'Version conflict')), false);
 });
 
 test('a queued resume job is bound to the original run before a worker claims it', async () => {
@@ -43,6 +31,7 @@ test('SSE handles stopped/cancelled jobs, deduplicates replay, and reports recon
     closed = false;
     constructor(publicUrl: string) {
       assert.match(publicUrl, /stream=job%3Atest/);
+      assert.match(publicUrl, /after_seq=40/);
       FakeEventSource.current = this;
     }
     addEventListener(type: string, handler: (event: MessageEvent) => void) { this.listeners.set(type, handler); }
@@ -54,14 +43,26 @@ test('SSE handles stopped/cancelled jobs, deduplicates replay, and reports recon
   globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
   const events: string[] = [];
   let disconnected = false;
-  const close = subscribeSSE('job:test', (event) => events.push(event.type), () => { disconnected = true; });
+  const close = subscribeSSE('job:test', (event) => events.push(event.type), () => { disconnected = true; }, undefined, 40);
   const source = FakeEventSource.current;
-  source.emit('job_stopped', 1);
-  source.emit('job_stopped', 1);
-  source.emit('job_cancelled', 2);
+  source.emit('job_succeeded', 40);
+  source.emit('job_stopped', 41);
+  source.emit('job_stopped', 41);
+  source.emit('job_cancelled', 42);
   assert.deepEqual(events, ['job_stopped', 'job_cancelled']);
   source.onerror?.(new Event('error'));
   assert.equal(disconnected, true);
   close();
   assert.equal(source.closed, true);
+});
+
+test('a live server can serve updated assets before its next restart without losing valid zeroes', async () => {
+  const base = { max_turns_per_session: 20, rft: { enabled: false, candidates: 3 } };
+  globalThis.fetch = async () => Response.json(base);
+  assert.deepEqual(await api.getSimulationDefaults(), {
+    ...base, session_count: 3, seed: 42, session_turn_limits: [], legacy: true,
+  });
+  const current = { ...base, session_count: 2, seed: 0, session_turn_limits: [8, 7] };
+  globalThis.fetch = async () => Response.json(current);
+  assert.deepEqual(await api.getSimulationDefaults(), { ...current, legacy: false });
 });

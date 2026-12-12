@@ -67,6 +67,7 @@ export interface ProjectedTurn {
 }
 
 export interface ProjectedSession {
+  winner_index?: number | null;
   session_index: number;
   plan?: any;
   summary?: string;
@@ -135,6 +136,7 @@ export interface SimulationJobPayload {
 }
 
 export interface JobItem {
+  event_seq?: number;
   job_id: string;
   kind: string;
   lane: 'long' | 'short';
@@ -218,6 +220,7 @@ export interface OperationRecord {
 }
 
 export interface CourseSessionDetail {
+  event_seq?: number;
   course_id: string;
   course_version?: number;
   session_index: number;
@@ -261,4 +264,35 @@ export interface ExportAudit {
   sha256: string;
   created_by: string;
   created_at: string;
+}
+
+export interface SkillNode {
+  skill_name: string;
+  skill_description: string;
+  parent_ids?: string[];
+  when_to_use?: string;
+  trigger?: string;
+}
+
+export interface SkillStage {
+  title: string;
+  meta_count: number;
+  micro_count: number;
+  meta_skills: Record<string, SkillNode>;
+  micro_skills: Record<string, SkillNode>;
+}
+
+export interface SkillTree {
+  therapy: string;
+  raw_tree: {
+    total_meta_count: number;
+    total_micro_count: number;
+    stages?: Record<string, SkillStage>;
+  };
+  active_release: { name: string; release_id: string } | null;
+  overlay_skills: Record<string, {
+    meta_id: string;
+    stage: string;
+    data: { name: string; description: string };
+  }>;
 }

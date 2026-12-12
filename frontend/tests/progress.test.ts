@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { JobItem, RunDetail, SimulationProgress } from '../src/types.ts';
+import type { JobItem, RunDetail, RunSummary, SimulationProgress } from '../src/types.ts';
+import { resolveSelection } from '../src/utils/simulation.ts';
 import { newerProgress, progressView } from '../src/utils/progress.ts';
 
 const progress: SimulationProgress = { phase: 'generating', session_index: 4, sessions_total: 7,
@@ -31,11 +32,12 @@ test('poll snapshots and replay cannot replace a newer attempt or newer live pro
   assert.equal(progressView(job, null, progress).completed, 3);
 });
 
-test('queued, stopped and failed states remain visible without pretending to reach 100 percent', () => {
-  assert.equal(progressView({ ...job, status: 'queued' }, null).title, '排队等待执行');
+test('stopped and failed states keep the committed session count', () => {
   assert.equal(progressView({ ...job, status: 'stopped' }, null, progress).completed, 3);
-  assert.equal(progressView({ ...job, status: 'failed' }, null, progress).running, false);
-  assert.equal(progressView({ ...job, status: 'failed' }, null, progress).error, true);
+  const failed = progressView({ ...job, status: 'failed' }, null, progress);
+  assert.equal(failed.running, false);
+  assert.equal(failed.error, true);
+  assert.equal(failed.completed, 3);
   assert.equal(progressView({ ...job, stop_requested: true }, null, progress).title, '等待当前会谈提交后停止');
 });
 
@@ -46,8 +48,21 @@ test('legacy jobs do not show an invented turn count or total', () => {
   assert.equal(view.title, '实验进行中');
 });
 
-test('a new queued experiment never inherits the count of an unrelated historical run', () => {
-  const history = { run_id: 'older-run', sessions: [{}, {}, {}], requested_sessions: 3, status: 'completed' } as RunDetail;
-  assert.equal(progressView({ ...job, run_id: null, status: 'queued' }, history).completed, 0);
-  assert.equal(progressView({ ...job, run_id: 'older-run', status: 'succeeded' }, { ...history, status: 'safety_hold' }).title, '安全暂停');
+test('only a resume job inherits history and safety holds survive job completion', () => {
+  const saved = { run_id: 'old', status: 'stopped', sessions: [{}, {}, {}] } as RunDetail;
+  const history = [{ run_id: saved.run_id }] as RunSummary[];
+  const queued = { ...job, status: 'queued' } as const;
+  assert.equal(resolveSelection(null, [queued], history).runId, null);
+  const fresh = progressView(queued, saved);
+  assert.equal(fresh.title, '排队等待执行');
+  assert.equal(fresh.completed, 0);
+
+  const resume = { ...queued, payload: { resume_run_id: saved.run_id } };
+  assert.deepEqual(resolveSelection(null, [resume], history), { job: resume, runId: saved.run_id });
+  assert.equal(progressView(resume, saved).completed, 3);
+  assert.equal(progressView(resume, saved).status, 'queued');
+  assert.equal(progressView({ ...resume, status: 'running' }, saved).status, 'running');
+  const done = { ...resume, status: 'succeeded' } as const;
+  assert.equal(progressView(done, { ...saved, status: 'safety_hold' }).title, '安全暂停');
+  assert.equal(progressView({ ...done, result: { status: 'safety_hold' } }).title, '安全暂停');
 });

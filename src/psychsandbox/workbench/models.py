@@ -75,6 +75,7 @@ class JobCreateRequest(BaseModel):
 
 
 class JobResponse(BaseModel):
+    event_seq: int = 0
     job_id: str
     kind: str
     lane: str
@@ -186,6 +187,7 @@ class CloseStepRecord(BaseModel):
 
 
 class CourseSessionDetailResponse(BaseModel):
+    event_seq: int = 0
     course_id: str
     course_version: int = 1
     session_index: int

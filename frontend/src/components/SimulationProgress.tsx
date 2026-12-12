@@ -39,8 +39,8 @@ export function SimulationProgress({ job, run, progress, connected, experiments,
       <div className="simulation-progress-meta">
         <span>{view.completed}{view.total ? ` / ${view.total}` : ''} 场已提交</span>
         {state && <span title="本次执行已用时间"><Clock3 size={11} />{elapsedText(elapsed)}</span>}
-        {view.running && !connected && <span className="progress-reconnecting" title="正在重新连接进度，后台实验继续运行"><WifiOff size={12} />重新连接</span>}
-        {experiments.length > 1 && <select aria-label="选择实验进度" value={job?.job_id ?? ''} onChange={event => onSelect(event.target.value)}>
+        {view.running && job && !connected && <span className="progress-reconnecting" title="正在重新连接进度，后台实验继续运行"><WifiOff size={12} />重新连接</span>}
+        {(experiments.length > 1 || (!job && experiments.length > 0)) && <select aria-label="选择实验进度" value={job?.job_id ?? ''} onChange={event => onSelect(event.target.value)}>
           {!job && <option value="">当前运行</option>}
           {experiments.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
         </select>}
@@ -63,7 +63,7 @@ export function SimulationProgress({ job, run, progress, connected, experiments,
       <span>已评估 {scoring.candidates_scored}/{scoring.candidates_total} 个候选</span>
       {scoring.eta > 0 && <span>约余 {elapsedText(scoring.eta)}</span>}
     </div>}
-    {view.running && !state && <p className="simulation-progress-caption">{view.status === 'queued' ? '任务开始后，这里会显示会谈、候选与评估进度。' : '正在同步当前阶段，已提交的会谈可在下方查看。'}</p>}
+    {view.running && job && !state && <p className="simulation-progress-caption">{view.status === 'queued' ? '任务开始后，这里会显示会谈、候选与评估进度。' : '正在同步当前阶段，已提交的会谈可在下方查看。'}</p>}
     {job?.error && <p className="simulation-progress-error" role="alert">{job.error}</p>}
     {view.success && view.total && view.completed < view.total && <p className="simulation-progress-caption">疗程已提前结束，实际完成 {view.completed} 场。</p>}
   </section>;

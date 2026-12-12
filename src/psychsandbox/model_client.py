@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ValidationError
 
 from .domain import ClinicalSummary, ScaleItems
-from .concurrency import model_concurrency
+from .concurrency import gather_and_drain, model_concurrency
 from .request_control import (
     RequestSlots, RequestTiming, current_request, instrumented_http_client,
 )
@@ -269,14 +269,13 @@ class OpenAICompatibleGateway(ModelGateway):
             batch_chars += len(text)
         if batch:
             batches.append(batch)
-        vectors = []
         async with AsyncOpenAI(
             api_key=api_key,
             base_url=base_url,
             timeout=float(os.getenv("EMBEDDING_TIMEOUT_SECONDS", "60")),
             http_client=instrumented_http_client(),
         ) as client:
-            for batch_index, batch in enumerate(batches):
+            async def embed_batch(batch_index: int, batch: list[str]) -> list[list[float]]:
                 _request_meta.set(
                     {
                         "response_format": "embeddings",
@@ -289,15 +288,19 @@ class OpenAICompatibleGateway(ModelGateway):
                     role="embedding",
                     output_schema_name="Embedding",
                     model=model,
-                    call=lambda batch=batch: client.embeddings.create(
+                    call=lambda: client.embeddings.create(
                         model=model, input=batch, encoding_format="float",
                     ),
                 )
                 rows = sorted(result.data, key=lambda row: row.index)
                 if [row.index for row in rows] != list(range(len(batch))):
                     raise ValueError("Embedding API returned missing or duplicate indices")
-                vectors.extend(row.embedding for row in rows)
-        return vectors
+                return [row.embedding for row in rows]
+
+            # Keep inputs in their original order even when later batches
+            # finish first. Drain cancelled requests before closing the client.
+            results = await gather_and_drain(embed_batch(i, batch) for i, batch in enumerate(batches))
+        return [vector for batch_vectors in results for vector in batch_vectors]
 
     async def _call_transport(
         self, *, role: str, output_schema_name: str,
@@ -317,6 +320,7 @@ class OpenAICompatibleGateway(ModelGateway):
         request_model = model if model is not None else getattr(self, "models", {}).get(role, "")
         timing = RequestTiming(RequestSlots(
             getattr(self, "request_limit", None) or model_concurrency(),
+            scoring=role == "supervisor",
         ))
         timing_token = current_request.set(timing)
         outcome = "cancelled"

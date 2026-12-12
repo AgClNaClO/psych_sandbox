@@ -1,17 +1,14 @@
 :root {
   --font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
-  --bg-main: #f8fafc;
+  --bg-main: #eef2f7;
   --bg-card: #ffffff;
-  --bg-sidebar: #0f172a;
   --bg-subtle: #f1f5f9;
   --text-main: #0f172a;
-  --text-muted: #64748b;
-  --text-white: #f8fafc;
+  --text-muted: #52647d;
   --border-color: #e2e8f0;
-  --primary: #2563eb;
+  --primary: #215ec8;
   --primary-hover: #1d4ed8;
   --success: #16a34a;
-  --warning: #d97706;
   --danger: #dc2626;
   --radius-sm: 4px;
   --radius-md: 8px;
@@ -123,7 +120,8 @@ button, a, input, select, textarea, summary {
   border-radius: var(--radius-md);
   border: 1px solid transparent;
   cursor: pointer;
-  transition: all 0.2s;
+  transition: background .15s, color .15s, border-color .15s;
+  box-shadow: 0 1px 2px #0f172a0a;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -229,6 +227,7 @@ button, a, input, select, textarea, summary {
   flex: 1;
   resize: none;
   height: 60px;
+  min-width: 0;
   padding: 10px 12px;
   font-size: 14px;
   border: 1px solid var(--border-color);
@@ -276,10 +275,6 @@ button, a, input, select, textarea, summary {
 .tag-info { background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; }
 .tag-neutral { background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0; }
 
-/* 按钮微阴影与高级质感 */
-.btn {
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
-}
 .btn:active:not(:disabled) {
   transform: translateY(1px);
 }
@@ -304,4 +299,11 @@ button, a, input, select, textarea, summary {
 }
 ::-webkit-scrollbar-thumb:hover {
   background: #94a3b8;
+}
+
+dialog { margin: auto; max-height: calc(100dvh - 28px); overflow-y: auto; }
+button:disabled { cursor: not-allowed; }
+button, input { accent-color: var(--primary); }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
 }

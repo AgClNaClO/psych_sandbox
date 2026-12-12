@@ -1,13 +1,4 @@
-"""科研 Web 工作台后端核心单元与集成测试
-
-覆盖重点：
-1. JobManager: 任务生命周期、租约超时与回收、心跳、双重栅栏防覆盖、停止/取消请求、双 lane 隔离；
-2. EventHub: 事件持久化、自增 seq、断线从 after_seq 重放、去重；
-3. Projections: 案例/流派投影、隐私保护（未披露 facts 隔离）、历史快照缺失标记；
-4. Interactive: 疗程创建、开场触发、幂等消息发送、版本乐观锁冲突 (409)、生成操作互斥、会后整理分步闭环与重试；
-5. Evolution: 不可变快照、内容哈希、提案校验、严格作者回避（作者审核自己报错）、发布与版本回滚；
-6. Export: SFT 合法上下文、DPO 同批次同上下文配对与安全过滤、稳定案例划分防数据泄漏。
-"""
+"""工作台任务、事件、人工会谈、技能发布及导出的后端回归。"""
 from __future__ import annotations
 
 import json
@@ -17,10 +8,6 @@ from pathlib import Path
 from psychsandbox.workbench.db import init_db
 from psychsandbox.workbench.job_manager import JobManager
 from psychsandbox.workbench.events import EventHub
-from psychsandbox.workbench.projections import (
-    list_case_summaries,
-    list_therapy_definitions,
-)
 from psychsandbox.workbench.interactive import (
     CourseManager,
     InteractiveRunner,
@@ -33,8 +20,6 @@ from psychsandbox.workbench.evolution import (
 )
 from psychsandbox.workbench.export import DataExporter, _stable_case_split
 from psychsandbox.agents.counselor import CounselorAgent
-from psychsandbox.config import default_config
-from psychsandbox.datasets import CaseRepository
 from psychsandbox.runtime.storage import SQLiteStore
 from tests.deterministic_gateway import DeterministicGateway
 
@@ -163,28 +148,7 @@ async def test_event_hub_persistence_and_replay(wb_env):
 
 
 # ====================================================
-# 3. 受控字段投影与隐私测试
-# ====================================================
-
-def test_projections_privacy_and_missing_snapshot(wb_env):
-    cfg = default_config()
-    repo = CaseRepository(cfg.processed_dataset_dir)
-    summaries = list_case_summaries(repo)
-    assert len(summaries) > 0
-    # 验证不含私有字段
-    for s in summaries:
-        assert hasattr(s, "case_id")
-        assert not hasattr(s, "private_profile")
-        assert not hasattr(s, "true_risk")
-
-    therapies = list_therapy_definitions()
-    assert len(therapies) == 5
-    ids = {t["therapy"] for t in therapies}
-    assert ids == {"behavioral", "cbt", "humanistic_existential", "psychodynamic", "postmodern"}
-
-
-# ====================================================
-# 4. 人工多会谈聊天与幂等测试
+# 3. 人工多会谈聊天与幂等测试
 # ====================================================
 
 def test_course_interactive_lifecycle_and_idempotency(wb_env):
@@ -295,7 +259,7 @@ async def test_interactive_runner_reply_and_close(wb_env):
 
 
 # ====================================================
-# 5. 技能实验室与演化闭环测试
+# 4. 技能实验室与演化闭环测试
 # ====================================================
 
 def test_skill_evolution_lifecycle_and_expert_review_gate(wb_env):
@@ -396,7 +360,7 @@ def test_skill_evolution_lifecycle_and_expert_review_gate(wb_env):
 
 
 # ====================================================
-# 6. 数据导出与案例防泄漏测试
+# 5. 数据导出与案例防泄漏测试
 # ====================================================
 
 def test_data_export_and_stable_splits(wb_env):

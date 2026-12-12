@@ -31,6 +31,108 @@ def wb(tmp_path):
     return path
 
 
+@pytest.mark.parametrize("cancel", [True, False])
+def test_expired_attempt_cannot_revive_or_commit_before_reaping(wb, cancel):
+    jobs = JobManager(wb)
+    queued = jobs.enqueue_job("simulation", "long", {"case_id": "case"})
+    expired = jobs.claim_job("long", "first", lease_seconds=-1)
+    fence = (queued.job_id, expired.attempt, "first")
+    assert jobs.heartbeat(*fence) == (False, False, False)
+    assert not jobs.bind_run(*fence, "wrong-run")
+    assert not jobs.complete_job(*fence, {"late": True})
+    assert not jobs.mark_stopped_job(*fence)
+    assert not jobs.fail_job(*fence, "late")
+    if cancel:
+        assert jobs.request_cancel(queued.job_id)
+    assert jobs.reap_stale_jobs() == 1
+    if cancel:
+        assert jobs.get_job(queued.job_id).status == "cancelled"
+        assert jobs.claim_job("long", "second") is None
+    else:
+        retry = jobs.claim_job("long", "second")
+        assert retry.attempt == expired.attempt + 1 and retry.run_id is None
+        assert jobs.fail_job(retry.job_id, retry.attempt, "second", "temporary")
+        assert jobs.claim_job("long", "third").error is None
+
+
+@pytest.mark.parametrize("outcome", ["queued_cancel", "expired_cancel", "exhausted", "failed"])
+def test_terminal_course_job_releases_only_its_own_close_and_publishes_cursor(wb, outcome):
+    courses, jobs = CourseManager(wb), JobManager(wb)
+    course = courses.create_course("cbt", "Close")
+    courses.submit_close_session(course.course_id, 1, "close", 1)
+    before = courses.get_session_detail(course.course_id, 1)
+    assert before.active_operation and before.event_seq > 0
+    [job] = jobs.list_jobs()
+    if outcome == "queued_cancel":
+        assert jobs.request_cancel(job.job_id)
+    elif outcome == "failed":
+        claimed = jobs.claim_job("short", "worker")
+        assert jobs.fail_job(job.job_id, claimed.attempt, "worker", "setup failed", retryable=False)
+    else:
+        attempts = 1 if outcome == "expired_cancel" else job.max_attempts
+        for attempt in range(attempts):
+            assert jobs.claim_job("short", "worker", lease_seconds=-1)
+            if outcome == "expired_cancel":
+                assert jobs.request_cancel(job.job_id)
+            assert jobs.reap_stale_jobs() == 1
+            if attempt + 1 < attempts:
+                assert courses.get_session_detail(course.course_id, 1).active_operation
+    after = courses.get_session_detail(course.course_id, 1)
+    assert after.status == "close_failed" and after.active_operation is None
+    assert after.last_operation.status == ("cancelled" if "cancel" in outcome else "failed")
+    [event] = EventHub(wb).get_events(f"course:{course.course_id}", after_seq=before.event_seq)
+    assert event.type == "operation_failed" and event.seq == after.event_seq
+    courses.submit_close_session(course.course_id, 1, "retry", after.course_version)
+    assert not jobs.request_cancel(job.job_id)
+    assert courses.get_session_detail(course.course_id, 1).active_operation.operation_id == "retry"
+
+
+def test_default_workbench_db_records_export_audits(tmp_path, monkeypatch, wb):
+    monkeypatch.setenv("PSYCHSANDBOX_WORKBENCH_DB", wb)
+    app = create_app(sim_db_path=tmp_path / "sim.sqlite3", trace_dir=tmp_path / "traces",
+                     frontend_dir=tmp_path / "no-frontend", export_dir=tmp_path / "exports")
+    with TestClient(app) as client:
+        exported = client.post("/api/exports/sft", json={"run_ids": []})
+        assert exported.status_code == 200, exported.text
+        [audit] = client.get("/api/exports/audits").json()
+        assert audit["export_id"] == exported.json()["export_id"]
+        assert audit["criteria"]["run_ids"] == [] and audit["row_count"] == 0
+
+
+def test_report_index_scans_once_and_preserves_ambiguous_and_missing_runs(tmp_path, monkeypatch):
+    from psychsandbox.artifacts import runs_with_reports
+
+    for label in ("first__run1", "second__run1", "third__run__002", "fourth__run3"):
+        folder = tmp_path / label
+        folder.mkdir()
+        if label != "second__run1":
+            (folder / "report.html").write_text("report", encoding="utf-8")
+    glob = Path.glob
+    scans = []
+
+    def count_scans(path, pattern):
+        scans.append(pattern)
+        return glob(path, pattern)
+
+    monkeypatch.setattr(Path, "glob", count_scans)
+    ids = ["run1", "run__002", "run3", "missing", "*", "../escaped"]
+    assert runs_with_reports(tmp_path, ids) == {"run__002", "run3"}
+    assert len(scans) == 1
+
+
+def test_session_defaults_are_read_from_project_config(wb, tmp_path, root, monkeypatch):
+    config = SandboxConfig(project_root=root, session_count=2, seed=0, max_turns_per_session=12,
+                           session_turn_limits=[7, 9])
+    monkeypatch.setattr("psychsandbox.workbench.api.default_config", lambda: config)
+    app = create_app(db_path=wb, sim_db_path=tmp_path / "sim.sqlite3", trace_dir=tmp_path / "traces",
+                     frontend_dir=tmp_path / "no-frontend")
+    with TestClient(app) as client:
+        assert client.get("/api/simulation-defaults").json() == {
+            "seed": 0, "session_count": 2, "max_turns_per_session": 12, "session_turn_limits": [7, 9],
+            "rft": {"enabled": config.rft.enabled, "candidates": config.rft.candidates},
+        }
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('crisis', [False, True])
 async def test_interactive_stage_progress_and_safety_hold(wb, monkeypatch, crisis):
@@ -332,16 +434,6 @@ def test_course_submission_and_job_are_atomic(wb, monkeypatch):
     assert manager.get_course(course.course_id).version == 1
 
 
-def test_repeated_api_message_enqueues_only_one_job(client, wb):
-    course = client.post("/api/courses", json={"therapy": "cbt", "title": "Test"}).json()
-    url = f"/api/courses/{course['course_id']}/sessions/1/messages"
-    body = {"message_id": "message", "operation_id": "operation", "expected_version": 1, "content": "你好"}
-    assert client.post(url, json=body).status_code == 200
-    assert client.post(url, json=body).status_code == 200
-    assert len(JobManager(wb).list_jobs()) == 1
-    assert client.post(url, json={**body, "content": "不同的消息"}).status_code == 409
-
-
 def test_course_lifecycle_guards_and_opening_idempotency(wb):
     manager = CourseManager(wb)
     course = manager.create_course("cbt", "Test")
@@ -426,13 +518,18 @@ async def test_close_failure_can_retry_completed_steps(wb, monkeypatch):
     await runner.execute_operation(course.course_id, retry.operation_id)
     assert manager.get_session_detail(course.course_id, 1).status == "closed"
     assert calls == 1
-    assert manager.create_session(course.course_id).session_index == 2
+    before = manager.get_session_detail(course.course_id, 1)
+    session = manager.create_session(course.course_id)
+    assert session.session_index == 2 and session.event_seq > before.event_seq
+    [event] = manager.events.get_events(f'course:{course.course_id}', after_seq=before.event_seq)
+    assert event.type == 'session_started' and event.payload['session_index'] == 2
 
 
 @pytest.mark.parametrize("kind", ["sft", "dpo"])
-@pytest.mark.parametrize("filename", ["../escape.jsonl", r"..\escape.jsonl", "/absolute.jsonl", "C:escape.jsonl", "NUL.jsonl", "file.txt"])
-def test_export_rejects_path_traversal_and_invalid_filenames(client, kind, filename):
-    assert client.post(f"/api/exports/{kind}", json={"output_filename": filename}).status_code == 422
+def test_export_rejects_path_traversal_and_invalid_filenames(client, kind):
+    for name in ("../escape.jsonl", r"..\escape.jsonl", "/absolute.jsonl", "C:escape.jsonl", "NUL.jsonl", "file.txt"):
+        response = client.post(f"/api/exports/{kind}", json={"output_filename": name})
+        assert response.status_code == 422, name
 
 
 def test_exports_are_isolated_per_invocation(client, tmp_path):

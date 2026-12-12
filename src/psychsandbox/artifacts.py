@@ -76,17 +76,55 @@ def find_run_dir(base: Path, run_id: str) -> Path:
     if not re.fullmatch(r"[\w-]+", run_id):
         raise ValueError("Invalid run identifier")
     matches = [path for path in base.glob(f"*__{run_id}") if path.is_dir()]
+    return _unique_run_dir(base.resolve(), run_id, matches)
+
+
+def _unique_run_dir(root: Path, run_id: str, matches: list[Path]) -> Path:
     if not matches:
         raise FileNotFoundError(f"No artifact directory for {run_id}")
     if len(matches) != 1:
         raise ValueError(f"Multiple artifact directories for {run_id}")
     path = matches[0].resolve()
-    if not path.is_relative_to(base.resolve()):
+    if not path.is_relative_to(root):
         raise ValueError("Run directory must stay inside its artifact root")
     return path
 
 
+def runs_with_reports(base: Path, run_ids: list[str]) -> set[str]:
+    """Resolve read-only report badges with one directory scan per history request."""
+    wanted = {run_id for run_id in run_ids if re.fullmatch(r"[\w-]+", run_id)}
+    if not wanted:
+        return set()
+    matches: dict[str, list[Path]] = {os.path.normcase(run_id): [] for run_id in wanted}
+    try:
+        root = base.resolve()
+        for path in base.glob("*__*"):
+            # IDs may themselves contain double underscores. Match every valid
+            # suffix, using the same platform case rules as path globbing.
+            for sep in re.finditer("(?=__)", path.name):
+                key = os.path.normcase(path.name[sep.start() + 2:])
+                if key in matches and path.is_dir():
+                    matches[key].append(path)
+    except OSError:
+        return set()
+    present = set()
+    for run_id in wanted:
+        try:
+            folder = _unique_run_dir(root, run_id, matches[os.path.normcase(run_id)])
+            if (folder / "report.html").is_file():
+                present.add(run_id)
+        except (OSError, ValueError):
+            # An absent or ambiguous report must not hide the underlying run.
+            continue
+    return present
+
+
 def write_json(path: Path, value: dict) -> None:
+    write_json_text(path, json.dumps(value, ensure_ascii=False, indent=2))
+
+
+def write_json_text(path: Path, serialized: str) -> None:
+    """Atomically publish JSON already serialized for a database checkpoint."""
     if os.name == "nt":
         # MoveFileEx (used by Path.replace) can reject a long destination even
         # when creating the shorter temporary file succeeded. Use Windows'
@@ -99,7 +137,7 @@ def write_json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     # Keep atomic-write names short enough for nested Windows run directories.
     temporary = path.with_name(f".tmp-{uuid.uuid4().hex[:16]}")
-    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.write_text(serialized + "\n", encoding="utf-8")
     # Windows readers/indexers may briefly deny replacement of an existing
     # checkpoint. Preserve atomicity; never delete the destination first.
     import time

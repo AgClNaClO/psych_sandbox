@@ -1341,6 +1341,8 @@ class CaseRepository:
         self,
         processed_dir: Path,
         raw_data_dir: Path | None = None,
+        *,
+        retain_profiles: bool = True,
     ):
         self.processed_dir = processed_dir
         if raw_data_dir is None and processed_dir.parent.name == "processed":
@@ -1349,6 +1351,8 @@ class CaseRepository:
                 raw_data_dir = candidate
         self.raw_data_dir = raw_data_dir
         self._index: dict[str, CounselingCase] | None = None
+        self._verified_rows: dict[bytes, str] = {}
+        self._retain_profiles = retain_profiles
 
     @classmethod
     def from_project(cls, project_root: Path) -> "CaseRepository":
@@ -1372,16 +1376,24 @@ class CaseRepository:
         )
 
     def get(self, case_id: str) -> CounselingCase:
-        self._ensure_index()
-        assert self._index is not None
-        if case_id in self._index:
-            return self._index[case_id]
-        available = ", ".join(sorted(self._index)[:10])
+        if self._retain_profiles:
+            self._ensure_index()
+            assert self._index is not None
+            index = self._index
+        else:
+            # A worker serves independent runs. Recheck sources on each job and
+            # construct a fresh instance of the requested case only.
+            index = self._load_index(only=case_id)
+        if case_id in index:
+            return index[case_id]
+        available = ", ".join(sorted(index or self._verified_rows.values())[:10])
         raise FileNotFoundError(f"Unknown case {case_id!r}; examples: {available}")
 
     def _ensure_index(self) -> None:
-        if self._index is not None:
-            return
+        if self._index is None:
+            self._index = self._load_index()
+
+    def _load_index(self, *, only: str | None = None) -> dict[str, CounselingCase]:
         manifest_path = self.processed_dir / "manifest.json"
         path = self.processed_dir / "all.jsonl"
         if not manifest_path.exists() or not path.exists():
@@ -1391,7 +1403,8 @@ class CaseRepository:
             )
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if (
-            str(manifest.get("profile_schema_version")) != PROFILE_SCHEMA_VERSION
+            not isinstance(manifest, dict)
+            or str(manifest.get("profile_schema_version")) != PROFILE_SCHEMA_VERSION
             or int(manifest.get("case_count", 0)) != 341
             or manifest.get("atomizer") != "extractive"
             or manifest.get("atomizer_prompt_version") != ATOMIZER_PROMPT_VERSION
@@ -1419,45 +1432,68 @@ class CaseRepository:
                         (self.raw_data_dir / therapy).glob("*.json"),
                         key=lambda candidate: int(candidate.stem),
                     )
-                if not files or item.get("source_digest") != _files_digest(files):
+                if not files or not isinstance(item, dict) or item.get("source_digest") != _files_digest(files):
                     raise RuntimeError(
                         f"Processed PsychEval source digest mismatch for {therapy}; "
                         "run explicit data convert."
                     )
         loaded: dict[str, CounselingCase] = {}
-        with path.open("r", encoding="utf-8") as handle:
+        verified: dict[bytes, str] = {}
+        ids: set[str] = set()
+        with path.open("rb") as handle:
             for line in handle:
-                if line.strip():
-                    payload = json.loads(line)
-                    raw_profile = payload.get("profile", {})
-                    if (
-                        raw_profile.get("schema_version") != PROFILE_SCHEMA_VERSION
-                        or "hidden_facts" in raw_profile
-                    ):
-                        raise RuntimeError(
-                            "Processed case is not a strict schema-v4 profile."
-                        )
-                    case = CounselingCase.model_validate(payload)
-                    if any(not has_semantic_content(n.source_text) for n in case.profile.evidence_nodes) or any(
-                        not has_semantic_content(d.content) for d in case.profile.disclosure_items
-                    ):
-                        raise RuntimeError(
-                            "Processed case contains punctuation-only evidence; run explicit "
-                            "scripts/clean_punctuation_evidence.py --apply or data convert."
-                        )
-                    loaded[case.case_id] = case
-        if len(loaded) != 341:
+                if not line.strip():
+                    continue
+                # Only byte-identical, previously validated rows may skip
+                # Pydantic. Never cache mutable profiles or skip the requested row.
+                digest = hashlib.sha256(line).digest() if only is not None else None
+                case_id = self._verified_rows.get(digest) if digest is not None else None
+                if case_id is None or case_id == only:
+                    case = self._validate_case(line)
+                    case_id = case.case_id
+                    if only is None or case_id == only:
+                        loaded[case_id] = case
+                if digest is not None:
+                    verified[digest] = case_id
+                if case_id in ids:
+                    raise RuntimeError(f"Duplicate processed case id: {case_id}")
+                ids.add(case_id)
+        if len(ids) != 341:
             raise RuntimeError(
                 f"PsychEval schema-v4 processed data expected 341 cases; "
-                f"found {len(loaded)}."
+                f"found {len(ids)}."
             )
         actual_counts = {
-            therapy: sum(case_id.startswith(f"psycheval-{therapy}-") for case_id in loaded)
+            therapy: sum(case_id.startswith(f"psycheval-{therapy}-") for case_id in ids)
             for therapy in _RAW_THERAPY_MAP
         }
         if actual_counts != expected_counts:
             raise RuntimeError(f"Processed PsychEval case distribution is invalid: {actual_counts}")
-        self._index = loaded
+        if only is not None:
+            self._verified_rows = verified
+        return loaded
+
+    @staticmethod
+    def _validate_case(line: bytes) -> CounselingCase:
+        payload = json.loads(line)
+        raw_profile = payload.get("profile") if isinstance(payload, dict) else None
+        if (
+            not isinstance(raw_profile, dict)
+            or raw_profile.get("schema_version") != PROFILE_SCHEMA_VERSION
+            or "hidden_facts" in raw_profile
+        ):
+            raise RuntimeError(
+                "Processed case is not a strict schema-v4 profile."
+            )
+        case = CounselingCase.model_validate(payload)
+        if any(not has_semantic_content(n.source_text) for n in case.profile.evidence_nodes) or any(
+            not has_semantic_content(d.content) for d in case.profile.disclosure_items
+        ):
+            raise RuntimeError(
+                "Processed case contains punctuation-only evidence; run explicit "
+                "scripts/clean_punctuation_evidence.py --apply or data convert."
+            )
+        return case
 
 
 def _map_stage(text: str) -> SessionStage:

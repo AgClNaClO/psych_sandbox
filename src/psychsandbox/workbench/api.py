@@ -12,6 +12,7 @@ import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from threading import Lock
 from typing import AsyncGenerator, Literal
 
 from dotenv import load_dotenv
@@ -78,6 +79,7 @@ def create_app(
     frontend_dir: Path | None = None,
     export_dir: Path | None = None,
 ) -> FastAPI:
+    db_path = str(get_db_path(db_path))
     init_db(db_path)
     config = default_config()
     sim_store_path = sim_db_path or config.database_path
@@ -85,9 +87,10 @@ def create_app(
     # All request handlers open their own short-lived connections via the path.
     sim_store.close()
     trace_directory = trace_dir or config.trace_dir
-    run_manager = RunManager(sim_store_path, trace_directory, workbench_database=get_db_path(db_path))
+    run_manager = RunManager(sim_store_path, trace_directory, workbench_database=Path(db_path))
     assets_directory = assets_dir or (config.project_root / "assets" / "skills" / "sect")
-    case_repo = CaseRepository(config.processed_dataset_dir)
+    case_lock = Lock()
+    case_summaries = None
 
     job_mgr = JobManager(db_path)
     event_hub = get_event_hub(db_path)
@@ -136,8 +139,20 @@ def create_app(
 
     @app.get("/api/cases")
     def get_cases():
+        nonlocal case_summaries
+        # Retain only the public projection, and let concurrent cold requests
+        # share the same validation pass. Failures remain retryable.
         try:
-            return list_case_summaries(case_repo)
+            with case_lock:
+                if case_summaries is None:
+                    case_summaries = list_case_summaries(CaseRepository(
+                        config.processed_dataset_dir, raw_data_dir=config.project_root / "data",
+                    ))
+                return case_summaries
+        except (ValueError, OSError, TypeError) as exc:
+            raise HTTPException(
+                status_code=503, detail="案例库无法读取，请检查原始数据和转换文件后重试。",
+            ) from exc
         except RuntimeError as exc:
             # An invalid processed library is unavailable, not an empty library.
             # Keep the repository's strict checks and explicit repair guidance.
@@ -175,13 +190,16 @@ def create_app(
     @app.get("/api/simulation-defaults")
     def get_simulation_defaults():
         return {
+            "seed": config.seed,
+            "session_count": config.session_count,
+            "session_turn_limits": config.session_turn_limits,
             "max_turns_per_session": config.max_turns_per_session,
             "rft": {"enabled": config.rft.enabled, "candidates": config.rft.candidates},
         }
 
     @app.get("/api/runs/{run_id}")
-    def get_run(run_id: str):
-        detail = get_run_detail(sim_store, trace_directory, run_id)
+    def get_run(run_id: str, include_rollouts: bool = True):
+        detail = get_run_detail(sim_store, trace_directory, run_id, include_rollouts=include_rollouts)
         if not detail:
             raise HTTPException(status_code=404, detail="Run not found")
         return detail

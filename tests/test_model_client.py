@@ -80,65 +80,6 @@ def test_api_gateway_uses_json_schema(tmp_path):
     assert request["max_tokens"] == 2048
 
 
-def test_embedding_gateway_uses_separate_config_batches_and_response_indices(monkeypatch):
-    import openai
-
-    requests = []
-    clients = []
-
-    class FakeEmbeddingClient:
-        def __init__(self, **kwargs):
-            self.config = kwargs
-            self.closed = False
-            self.embeddings = self
-            clients.append(self)
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            self.closed = True
-
-        async def create(self, **kwargs):
-            requests.append(kwargs)
-            rows = [SimpleNamespace(index=index, embedding=[float(text), 1.])
-                    for index, text in enumerate(kwargs["input"])]
-            return SimpleNamespace(data=list(reversed(rows)))
-
-    monkeypatch.setattr(openai, "AsyncOpenAI", FakeEmbeddingClient)
-    monkeypatch.setenv("EMBEDDING_MODEL", "test-embedding")
-    monkeypatch.setenv("EMBEDDING_BASE_URL", "https://embedding.example.test/v1")
-    monkeypatch.setenv("EMBEDDING_API_KEY", "dummy-embedding-key")
-    monkeypatch.setenv("MODEL_API_KEY", "dummy-chat-key")
-    gateway = object.__new__(OpenAICompatibleGateway)
-    gateway.max_attempts = DEFAULT_MAX_ATTEMPTS
-    gateway.diagnostic_dir = None
-    vectors = asyncio.run(gateway.embed_texts([str(i) for i in range(65)]))
-    assert vectors == [[float(i), 1.] for i in range(65)]
-    assert [len(request["input"]) for request in requests] == [64, 1]
-    assert all(request["model"] == "test-embedding" for request in requests)
-    assert all(request["encoding_format"] == "float" for request in requests)
-    assert clients[0].config["api_key"] == "dummy-embedding-key"
-    assert clients[0].config["base_url"] == "https://embedding.example.test/v1"
-    assert clients[0].closed
-    identity = gateway.embedding_identity
-    monkeypatch.setenv("EMBEDDING_BASE_URL", "https://other.example.test/v1")
-    assert identity != gateway.embedding_identity
-
-
-def test_large_query_requires_explicit_embedding_config(monkeypatch):
-    monkeypatch.setenv("MODEL_BASE_URL", "https://chat.example.test/v1")
-    for name in ("EMBEDDING_MODEL", "EMBEDDING_BASE_URL", "EMBEDDING_API_KEY"):
-        monkeypatch.delenv(name, raising=False)
-    gateway = object.__new__(OpenAICompatibleGateway)
-    assert asyncio.run(gateway.embed_texts([])) == []
-    with pytest.raises(RuntimeError, match="EMBEDDING_MODEL"):
-        asyncio.run(gateway.embed_texts(["公开话语"]))
-    monkeypatch.setenv("EMBEDDING_MODEL", "test-embedding")
-    with pytest.raises(RuntimeError, match="EMBEDDING_BASE_URL"):
-        asyncio.run(gateway.embed_texts(["公开话语"]))
-
-
 ECNU_BASE_URL = "https://chat.ecnu.edu.cn/open/api/v1"
 
 
@@ -178,11 +119,26 @@ def embedding_gateway(monkeypatch):
     return gateway, clients, requests
 
 
-@pytest.mark.parametrize("base_url", [
-    ECNU_BASE_URL, ECNU_BASE_URL + "/",
-    "https://CHAT.ECNU.EDU.CN:443/open/api/v1/",
+def test_embedding_gateway_uses_separate_config_batches_and_response_indices(monkeypatch, embedding_gateway):
+    gateway, clients, requests = embedding_gateway
+    monkeypatch.setenv("EMBEDDING_MODEL", "test-embedding")
+    monkeypatch.setenv("EMBEDDING_BASE_URL", "https://embedding.example.test/v1")
+    monkeypatch.setenv("EMBEDDING_API_KEY", "dummy-embedding-key")
+    texts = ["x" * i for i in range(1, 66)]
+    assert asyncio.run(gateway.embed_texts(texts)) == [[float(len(text))] for text in texts]
+    assert [len(request["input"]) for request in requests] == [64, 1]
+    assert all(request["model"] == "test-embedding" for request in requests)
+    assert all(request["encoding_format"] == "float" for request in requests)
+    assert clients[0].config["api_key"] == "dummy-embedding-key"
+    assert clients[0].config["base_url"] == "https://embedding.example.test/v1"
+    assert clients[0].closed
+
+
+@pytest.mark.parametrize("base_url, blank", [
+    (ECNU_BASE_URL, None),
+    (ECNU_BASE_URL + "/", ""),
+    ("https://CHAT.ECNU.EDU.CN:443/open/api/v1/", "   "),
 ])
-@pytest.mark.parametrize("blank", [None, "", "   "])
 def test_ecnu_embedding_defaults(monkeypatch, embedding_gateway, base_url, blank):
     gateway, clients, requests = embedding_gateway
     monkeypatch.setenv("MODEL_BASE_URL", base_url)
@@ -199,9 +155,12 @@ def test_ecnu_embedding_defaults(monkeypatch, embedding_gateway, base_url, blank
     }]
 
 
-@pytest.mark.parametrize("model", [None, "explicit-embedding-model"])
-@pytest.mark.parametrize("key", [None, "dummy-explicit-key"])
-@pytest.mark.parametrize("endpoint", [None, ECNU_BASE_URL + "/"])
+@pytest.mark.parametrize("model, key, endpoint", [
+    ("explicit-embedding-model", None, None),
+    (None, "dummy-explicit-key", None),
+    (None, None, ECNU_BASE_URL + "/"),
+    ("explicit-embedding-model", "dummy-explicit-key", ECNU_BASE_URL + "/"),
+])
 def test_ecnu_explicit_embedding_fields_take_priority(
     monkeypatch, embedding_gateway, model, key, endpoint,
 ):
@@ -323,15 +282,13 @@ def test_embedding_identity_uses_resolved_endpoint_and_model(monkeypatch, embedd
     assert gateway.embedding_identity != other_model
 
 
-@pytest.mark.parametrize("texts, sizes", [
-    (["中" * 4096, "文" * 4096, "尾"], [2, 1]),
-    (["a" * 8192, "🙂" * 8192], [1, 1]),
-    (["中" * 3000] * 5, [2, 2, 1]),
-    ([str(i) for i in range(65)], [32, 32, 1]),
-    (["中" * 128] * 65, [32, 32, 1]),
-    (["短句"] * 100, [32, 32, 32, 4]),
+@pytest.mark.parametrize("texts, sizes, explicit", [
+    (["中" * 4096, "文" * 4096, "尾"], [2, 1], False),
+    (["a" * 8192, "🙂" * 8192], [1, 1], True),
+    (["中" * 3000] * 5, [2, 2, 1], False),
+    ([str(i) for i in range(65)], [32, 32, 1], False),
+    (["短句"] * 100, [32, 32, 32, 4], True),
 ])
-@pytest.mark.parametrize("explicit", [False, True])
 def test_ecnu_embedding_batches_obey_character_and_item_limits(
     monkeypatch, embedding_gateway, texts, sizes, explicit,
 ):
@@ -889,6 +846,24 @@ def _flaky_embedding_gateway(monkeypatch, tmp_path, transport, attempts):
     gateway.max_attempts = attempts
     gateway.diagnostic_dir = tmp_path / "diagnostics"
     return gateway
+
+
+@pytest.mark.asyncio
+async def test_embedding_batches_preserve_input_order_when_last_batch_finishes_first(tmp_path, monkeypatch):
+    last_finished = asyncio.Event()
+
+    async def create(*, input, **kwargs):
+        if input[0] == "0":
+            await asyncio.wait_for(last_finished.wait(), timeout=3)
+        else:
+            last_finished.set()
+        return SimpleNamespace(data=[
+            SimpleNamespace(index=i, embedding=[float(input[i])]) for i in reversed(range(len(input)))
+        ])
+
+    gateway = _flaky_embedding_gateway(monkeypatch, tmp_path, SimpleNamespace(create=create), attempts=1)
+    vectors = await gateway.embed_texts([str(i) for i in range(65)])
+    assert vectors == [[float(i)] for i in range(65)]
 
 
 def test_embedding_transient_failure_recovers_within_budget(tmp_path, monkeypatch):

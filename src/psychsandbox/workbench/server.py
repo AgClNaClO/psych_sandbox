@@ -23,10 +23,10 @@ def main():
     parser.add_argument("--reload", action="store_true", help="Enable reload")
     args = parser.parse_args()
 
-    print(f"==================================================")
+    print("==================================================")
     print(f"科研 Web 工作台服务已启动: http://{args.host}:{args.port}")
     print(f"模式: 本地科研单机模式 (监听: {args.host})")
-    print(f"==================================================")
+    print("==================================================")
 
     uvicorn.run(
         "psychsandbox.workbench.api:create_app", factory=True,

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .db import db_transaction, get_connection
+from .projections import run_summaries
 from .models import (
     ExportAuditResponse,
     ExperimentComparisonRow,
@@ -479,48 +480,17 @@ class ExperimentAnalytics:
         self.wb_db_path = wb_db_path
 
     def get_comparison_rows(self) -> list[ExperimentComparisonRow]:
-        conn = sqlite3.connect(str(self.sim_store.path), check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        try:
-            cur = conn.cursor()
-            cur.execute(
-                """SELECT r.run_id, r.case_id, r.therapy, r.status, r.created_at,
-                          (SELECT COUNT(*) FROM sessions s WHERE s.run_id = r.run_id) AS sess_cnt,
-                          (SELECT h.report_json FROM holistic_evaluations h WHERE h.run_id = r.run_id) AS h_json
-                   FROM experiment_runs r
-                   ORDER BY r.created_at DESC"""
+        return [
+            ExperimentComparisonRow(
+                run_id=run.run_id, case_id=run.case_id, therapy=run.therapy, status=run.status,
+                sessions_completed=run.completed_sessions, created_at=run.created_at,
+                model_supervisor_score=run.holistic_score,
+                human_feedback_score=None, auto_sim_score=None,
+                cost_estimate_cny=None, latency_sec_avg=None,
+                failure_rate=1.0 if run.status == "failed" else 0.0,
             )
-            rows = []
-            for r in cur.fetchall():
-                run_id = r["run_id"]
-                h_score = None
-                if r["h_json"]:
-                    try:
-                        data = json.loads(r["h_json"])
-                        h_score = next((data[key] for key in ("counselor_overall", "holistic_score", "overall_score")
-                                        if data.get(key) is not None), None)
-                    except Exception:
-                        pass
-
-                rows.append(
-                    ExperimentComparisonRow(
-                        run_id=run_id,
-                        case_id=r["case_id"],
-                        therapy=r["therapy"],
-                        status=r["status"],
-                        sessions_completed=r["sess_cnt"] or 0,
-                        model_supervisor_score=h_score,
-                        human_feedback_score=None,  # 真实人工反馈未发生时保持真实 None，不造假
-                        auto_sim_score=None,
-                        cost_estimate_cny=None,  # 无精确计量时显示 None（未知）
-                        latency_sec_avg=None,
-                        failure_rate=1.0 if r["status"] == "failed" else 0.0,
-                        created_at=r["created_at"],
-                    )
-                )
-            return rows
-        finally:
-            conn.close()
+            for run in run_summaries(self.sim_store)
+        ]
 
     def calculate_metric_stats(self, scores: list[float], metric_name: str) -> MetricStats:
         n = len(scores)

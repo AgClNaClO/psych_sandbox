@@ -2,17 +2,18 @@
 
 React、TypeScript与Vite构建本地实验界面。主要流程为自动仿真、人工疗程、技能树浏览、实验比较与导出；API和Worker说明见 [工作台文档](../docs/workbench/README.md)。
 
+前端或其调用的 API 有变更时，在项目根目录运行[两项常规测试](../README.md#11-运行自动化测试)。
+
 ```powershell
-npm --prefix frontend ci
-npm --prefix frontend run dev
+python -B -m pytest -q
 npm --prefix frontend test
-npm --prefix frontend run lint
-npm --prefix frontend run build
 ```
 
-在项目根目录执行上述命令。开发页为 `http://127.0.0.1:5173`，`/api` 代理到 `http://127.0.0.1:8000`；批处理工作台入口使用 8001。生产静态包输出到 `src/psychsandbox/workbench/frontend_dist`，由 FastAPI 托管。修改界面后必须通过测试、lint 和含 TypeScript 检查的 build；仅改说明文档无需重建静态包。
+首次开发用 `npm --prefix frontend ci` 安装依赖，用 `npm --prefix frontend run dev` 启动开发页 `http://127.0.0.1:5173`。`/api` 代理到 `http://127.0.0.1:8000`。需要更新 8001 工作台页面时，用 `npm --prefix frontend run build` 生成 FastAPI 托管的静态包 `src/psychsandbox/workbench/frontend_dist`。
 
-请求携带服务端会谈版本和稳定操作ID；409冲突先同步权威版本，不为重试换一个ID。SSE使用真实任务通道和seq重放；切换案例或会谈时丢弃迟到请求。分数缺失显示未知，0显示0；勿用界面摘要推断临床结论。密钥只留后端环境，不写入前端资源。
+人工会谈请求携带会谈版本和稳定的操作 ID。只有版本冲突且当前会谈仍可写时，才使用原消息 ID 和操作 ID 重试一次。输入法组词时按 Enter 不会发送。切换工作台页面时，新实验参数和当前会谈草稿保留在内存中。SSE 使用任务或疗程快照中的 `event_seq` 续接，切换选择后丢弃迟到的响应。密钥只留在后端。
+
+`SimulationConfig` 管理新增实验的配置草稿和案例搜索。`useSimulationRuns` 负责历史选择、任务轮询、事件订阅与回放。`useCourse` 负责会谈版本、消息提交与事件同步。`Workspace` 在窄屏下提供各栏之间的切换。技能目录检索和评测筛选分别使用 `utils/skillTree.ts` 和 `utils/comparison.ts`，表格、统计与导出共用筛选结果。
 
 自动实验台将配置、会谈回放和分析督导分栏展示；同一轮按咨询师发言、来访者回答的轨迹顺序回放，咨询师在左、来访者在右。会谈导航可横向滚动，日志、计划和评估摘要可折叠；窄屏通过「实验配置」「分析与督导」打开侧栏，按 Esc 可关闭。三栏固定在工作区内，实验配置使用紧凑间距，表单和启动按钮完整展示；历史运行列表独立滚动，较多的逐场轮数设置在局部列表中滚动。回放顺序及缺失回答由前端回归测试覆盖。
 
@@ -26,4 +27,4 @@ npm --prefix frontend run build
 
 进度契约由 `src/types.ts`、`src/utils/progress.ts` 和 `SimulationProgress` 组件维护。任务查询返回当前 attempt 的最新持久快照，SSE 的 `simulation_status` 按 attempt/revision 合并；旧任务缺少快照时显示同步提示和已存会谈。提交进度只统计已落库场次；候选条标明“轮上限”，提前结束的成功疗程显示实际完成场数。相关回归位于 `tests/progress.test.ts`，回放与数值续跑测试分别在同目录维护。
 
-病例接口返回 503 时显示后端修复说明，不把编译失败伪装成“没有案例”。真实浏览器中的宽度、滚动、侧栏折叠和重连仍需单独验收，单元测试不替代视觉检查。
+病例接口返回 503 时显示后端修复说明和重试入口。

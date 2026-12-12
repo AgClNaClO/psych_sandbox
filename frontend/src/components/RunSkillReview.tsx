@@ -1,14 +1,11 @@
 import { useEffect, useState } from 'react';
 import { GitBranch } from 'lucide-react';
 import { api } from '../services/api';
+import { stageName } from '../utils/display';
 import type { RunSkillSuggestion, SkillReviewDecision, SuggestedSkill } from '../types';
 
 const statusLabels = {
   pending: '待审核', accepted: '已采纳', rejected: '已拒绝', skipped: '无需修改', failed: '提取或对比失败',
-};
-
-const stageLabels: Record<string, string> = {
-  case_conceptualization: '概念化', core_intervention: '核心干预', consolidation: '巩固',
 };
 
 function SkillDefinition({ label, skill }: { label: string; skill: SuggestedSkill }) {
@@ -50,7 +47,7 @@ function ReviewItem({ item, onDecision }: {
       {item.after && <span className="tag tag-neutral">{statusLabels[item.status]}</span>}
     </summary>
     <div className="skill-review-body">
-      {action && <h4>{action}{stage && ' · ' + (stageLabels[stage] ?? stage)}</h4>}
+      {action && <h4>{action}{stage && ' · ' + stageName(stage)}</h4>}
       <small>RFT 胜出候选 {item.winner_index}{item.meta_skill_id && ' · 父元技能 ' + item.meta_skill_id}</small>
       <p>{item.reason}</p>
       {item.before && <SkillDefinition label="修改前" skill={item.before} />}

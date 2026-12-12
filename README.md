@@ -451,20 +451,14 @@ Python seed 主要控制本地流程；温度0也不保证远端模型逐次逐�
 
 ## 11. 运行自动化测试
 
-```bat
-python -B -m pytest -q
-```
+在项目根目录按变更范围运行以下两类测试。
 
-使用 Python 3.11+ 与 `.[dev]`，全部 `tests/` 通过才完成代码或资源变更。测试包含模型请求契约、五流派隔离、披露证据、记忆、会谈恢复、RFT安全/选优、逐条目位置分布、并发审计、工作台与导出等。
+| 测试 | 适用范围 | 命令 |
+|---|---|---|
+| Python 全量测试 | 所有代码或资源变更 | `python -B -m pytest -q` |
+| 前端单元测试 | 前端或其调用的 API 有变更时追加 | `npm --prefix frontend test` |
 
-测试按次写入 `runs/tests/<时间__pytest__编号>`，结束默认清除本次目录。保留现场可在 CMD 中先执行：
-
-```bat
-set PSYCHSANDBOX_KEEP_TESTS=1
-python -B -m pytest -q
-```
-
-前端代码变更另执行 `npm --prefix frontend test`、`npm --prefix frontend run lint`、`npm --prefix frontend run build`。离线测试不调用真实模型，不替代供应商探针或人工浏览器验收；历史通过数只能作为对应日期的证据。
+Python 使用 3.11+ 和 `.[dev]`，运行整个 `tests/` 目录。两套测试均离线执行。Python 测试产物默认在结束时清除，如需保留现场，在 CMD 中先执行 `set PSYCHSANDBOX_KEEP_TESTS=1`。详见[产物管理](docs/RUN_ARTIFACTS.md)。
 
 ## 12. 数据和存储边界
 

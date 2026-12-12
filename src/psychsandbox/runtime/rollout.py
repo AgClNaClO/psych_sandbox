@@ -11,8 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..artifacts import write_json
-from ..concurrency import gather_and_drain as _gather_and_drain
+from ..artifacts import write_json, write_json_text
+from ..concurrency import gather_and_drain
 from ..domain import (
     ClientState, CounselingCase, RFTConfig, RolloutCandidateSummary, RolloutReward,
     RolloutSelection, SessionMemory, SessionPlan, SessionRecord,
@@ -217,8 +217,10 @@ class SessionRolloutRunner:
                 "memory_after_dialogue": candidate.memory.model_dump(mode="json"),
                 "partial": candidate.partial,
             }
-            write_json(self.run_dir / candidate.summary.artifact_path, payload)
-            self.store.save_rollout_candidate(batch_id, candidate.summary.index, payload)
+            # Keep the full risk prefix and write identical JSON to both stores.
+            serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            write_json_text(self.run_dir / candidate.summary.artifact_path, serialized)
+            self.store.save_rollout_candidate(batch_id, candidate.summary.index, serialized)
 
         def make_candidate(index: int) -> _Candidate:
             path = directory / f"candidate-{index:03d}.json"
@@ -415,6 +417,8 @@ class SessionRolloutRunner:
             # finish, preserve the historical lowest-index duplicate identity.
             # The judge sees the same intake/dialogue; branch memory stays local.
             for key, group in identical.items():
+                if len(group) == 1:
+                    continue
                 source = seen[key]
                 canonical = min(group, key=lambda c: c.summary.index)
                 if canonical is not source:
@@ -435,7 +439,7 @@ class SessionRolloutRunner:
                     save_candidate(candidate)
 
         try:
-            await _gather_and_drain([sample_and_judge(candidate) for candidate in candidates])
+            await gather_and_drain(sample_and_judge(candidate) for candidate in candidates)
             hold_if_crisis()
             canonicalize_duplicates()
 

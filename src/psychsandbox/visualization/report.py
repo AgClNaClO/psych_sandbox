@@ -413,9 +413,9 @@ def _turn_decision_card(record: dict[str, Any]) -> str:
         f'<p>{escape(strategy)}</p>'
         f'</div>'
         + (
-            f'<div class="thinking-item skills">'
-            f'<strong>🛠 使用技能</strong>'
-            f'<div class="skill-tags">'
+            '<div class="thinking-item skills">'
+            '<strong>🛠 使用技能</strong>'
+            '<div class="skill-tags">'
             + "".join(
                 f'<span class="skill-tag">{escape(_skill_name_for(s))}</span>'
                 for s in skills

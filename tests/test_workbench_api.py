@@ -13,7 +13,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from psychsandbox.workbench.api import create_app
-from psychsandbox.workbench.db import init_db
+from psychsandbox.workbench.job_manager import JobManager
 from psychsandbox.runtime.storage import SQLiteStore
 
 
@@ -22,7 +22,6 @@ def workbench_client(tmp_path: Path):
     db_path = str(tmp_path / "test_wb.sqlite3")
     sim_db_path = str(tmp_path / "test_sim.sqlite3")
 
-    init_db(db_path)
     sim_store = SQLiteStore(sim_db_path)
 
     # 创建一条实验记录供评测大盘与导出读取
@@ -41,11 +40,14 @@ def workbench_client(tmp_path: Path):
     app = create_app(
         db_path=db_path,
         sim_db_path=Path(sim_db_path),
-        frontend_dir=f_dir,
+        frontend_dir=f_dir, trace_dir=tmp_path / "traces", export_dir=tmp_path / "exports",
     )
 
-    with TestClient(app) as client:
-        yield client, db_path, sim_store
+    try:
+        with TestClient(app) as client:
+            yield client, db_path, sim_store
+    finally:
+        sim_store.close()
 
 
 def test_api_therapies_and_cases(workbench_client):
@@ -56,9 +58,8 @@ def test_api_therapies_and_cases(workbench_client):
     assert resp.status_code == 200
     therapies = resp.json()
     assert len(therapies) == 5
-    therapy_ids = [t["therapy_id"] for t in therapies]
-    assert "cbt" in therapy_ids
-    assert "behavioral" in therapy_ids
+    expected = {"behavioral", "cbt", "humanistic_existential", "psychodynamic", "postmodern"}
+    assert {t["therapy_id"] for t in therapies} == {t["therapy"] for t in therapies} == expected
 
     # 2. 查询受控案例投影
     resp = client.get("/api/cases")
@@ -69,33 +70,29 @@ def test_api_therapies_and_cases(workbench_client):
             for therapy in ("bt", "cbt", "het", "pdt", "pmt")} == {
         "bt": 43, "cbt": 148, "het": 50, "pdt": 50, "pmt": 50,
     }
-    first_case = cases[0]
-    assert "case_id" in first_case
-    assert "client_name" in first_case
-    assert "client_gender" in first_case
-    # 隐私保护断言：绝对不能直接暴露未披露的 private_notes 或内部全画像
-    assert "private_notes" not in first_case
-    assert "unconscious_conflict" not in first_case
+    private = {"private_notes", "unconscious_conflict", "private_profile", "true_risk"}
+    for case in cases:
+        assert {"case_id", "client_name", "client_gender"} <= case.keys()
+        assert private.isdisjoint(case)
 
 
-def test_api_cases_reports_unavailable_and_can_be_retried(workbench_client, monkeypatch):
+def test_api_case_library_retries_failures_and_caches_only_success(workbench_client, monkeypatch):
     client, _, _ = workbench_client
-    from psychsandbox.datasets import CaseRepository
-
     guidance = "Processed case contains punctuation-only evidence; run explicit data convert."
+    responses = iter([RuntimeError(guidance), ValueError("malformed private profile"), [{"case_id": "example"}]])
 
-    def unavailable(_repo):
-        raise RuntimeError(guidance)
+    def summaries(repo):
+        result = next(responses)
+        if isinstance(result, Exception):
+            raise result
+        return result
 
-    with monkeypatch.context() as patch:
-        patch.setattr(CaseRepository, "list", unavailable)
-        response = client.get("/api/cases")
-        assert response.status_code == 503
-        assert response.json() == {"detail": guidance}
-
-    response = client.get("/api/cases")
-    assert response.status_code == 200
-    assert len(response.json()) == 341
+    monkeypatch.setattr("psychsandbox.workbench.api.list_case_summaries", summaries)
+    stale = client.get("/api/cases")
+    assert stale.status_code == 503 and stale.json() == {"detail": guidance}
+    invalid = client.get("/api/cases")
+    assert invalid.status_code == 503 and "private" not in invalid.text
+    assert client.get("/api/cases").json() == client.get("/api/cases").json() == [{"case_id": "example"}]
 
 
 def test_api_jobs_lifecycle(workbench_client):
@@ -133,7 +130,7 @@ def test_api_jobs_lifecycle(workbench_client):
 
 
 def test_api_interactive_courses_and_messages(workbench_client):
-    client, _, _ = workbench_client
+    client, db_path, _ = workbench_client
 
     # 1. 创建多会谈人工疗程
     resp = client.post(
@@ -156,56 +153,32 @@ def test_api_interactive_courses_and_messages(workbench_client):
     detail = resp.json()
     assert detail["course_id"] == course_id
 
-    # 3. 发送消息（带操作防重与乐观锁校验）
-    msg_resp = client.post(
-        f"/api/courses/{course_id}/sessions/1/messages",
-        json={
-            "message_id": "msg-api-01",
-            "operation_id": "op-api-01",
-            "expected_version": 1,
-            "content": "您好，我最近总是感到非常压抑和绝望。",
-            "source": "participant_natural",
-        },
-    )
-    assert msg_resp.status_code == 200
-    res_data = msg_resp.json()
-    assert res_data["message"]["content"] == "您好，我最近总是感到非常压抑和绝望。"
-    assert res_data["operation"]["status"] in ("pending", "processing", "completed")
+    url = f"/api/courses/{course_id}/sessions/1/messages"
+    message = {
+        "message_id": "msg-api-01", "operation_id": "op-api-01", "expected_version": 1,
+        "content": "您好，我最近总是感到非常压抑和绝望。", "source": "participant_natural",
+    }
+    sent = client.post(url, json=message)
+    assert sent.status_code == 200
+    assert sent.json()["message"]["content"] == message["content"]
+    assert sent.json()["operation"]["status"] == "pending"
 
-    # 4. 幂等性测试：使用相同 message_id 再次发送，应立即返回原记录
-    idemp_resp = client.post(
-        f"/api/courses/{course_id}/sessions/1/messages",
-        json={
-            "message_id": "msg-api-01",
-            "operation_id": "op-api-01",
-            "expected_version": 1,
-            "content": "您好，我最近总是感到非常压抑和绝望。",
-            "source": "participant_natural",
-        },
-    )
-    assert idemp_resp.status_code == 200
-    assert idemp_resp.json()["message"]["message_id"] == "msg-api-01"
+    repeated = client.post(url, json=message)
+    assert repeated.status_code == 200
+    assert repeated.json()["message"]["message_id"] == message["message_id"]
+    assert client.post(url, json={**message, "content": "不同的消息"}).status_code == 409
+    stale = {**message, "message_id": "msg-api-02", "operation_id": "op-api-02", "expected_version": 999}
+    assert client.post(url, json=stale).status_code == 409
+    assert len(JobManager(db_path).list_jobs()) == 1
 
-    # 5. 乐观锁冲突测试：错误的 expected_version 应被拒绝 (409 Conflict)
-    conflict_resp = client.post(
-        f"/api/courses/{course_id}/sessions/1/messages",
-        json={
-            "message_id": "msg-api-02",
-            "operation_id": "op-api-02",
-            "expected_version": 999,
-            "content": "冲突测试消息",
-        },
-    )
-    assert conflict_resp.status_code == 409
-
-    # 6. 验证会话详情返回 active_operation 与 reset-lock
+    # 验证会话详情返回 active_operation 与 reset-lock
     sess_resp = client.get(f"/api/courses/{course_id}/sessions/1")
     assert sess_resp.status_code == 200
     sess_detail = sess_resp.json()
     assert sess_detail["active_operation"] is not None
     assert sess_detail["active_operation"]["operation_id"] == "op-api-01"
 
-    # 7. 重置操作锁
+    # 重置操作锁
     reset_resp = client.post(f"/api/courses/{course_id}/sessions/1/reset-lock")
     assert reset_resp.status_code == 200
     assert reset_resp.json()["unlocked_operations"] == 1
@@ -353,7 +326,7 @@ def test_api_analytics_and_audited_exports(workbench_client, tmp_path: Path):
     audits_resp = client.get("/api/exports/audits")
     assert audits_resp.status_code == 200
     audits_list = audits_resp.json()
-    assert len(audits_list) >= 2
+    assert {sft_audit["export_id"], dpo_audit["export_id"]} <= {item["export_id"] for item in audits_list}
 
 
 def test_api_frontend_static_serving(workbench_client):

@@ -2,7 +2,9 @@
 
 ## Verification
 
-Use Python 3.11+ with `.[dev]`. Run `pytest -q` before completing code or resource changes; completion means all tests under `tests/` pass. Keep credentials, virtual environments, generated runs, downloaded data, processed caches and bytecode outside Git according to `.gitignore`.
+Routine verification has only two test suites. Run the full Python suite with `pytest -q` on Python 3.11+ with `.[dev]` before completing code or resource changes. All tests under `tests/` must pass. For frontend changes or changes to the API it consumes, also run the frontend unit tests with `npm --prefix frontend test` from the repository root.
+
+Keep credentials, virtual environments, generated runs, downloaded data, processed caches and bytecode outside Git according to `.gitignore`.
 
 Keep generated artifacts under `runs/tests` or `runs/runtime`, with one directory per invocation. Use `tmp_path` for test output. Read `docs/RUN_ARTIFACTS.md` when adding output paths, temporary files, CLI commands or artifact migrations; preserve retained runs and the shared runtime database. Use `runs delete --run <id>` for a read-only preview and `--yes` for explicit deletion. Read `docs/RUN_ARTIFACTS.md` before changing cleanup: honor run locks and deletion journals, retain shared cases/skills, and never infer deletion authority merely from a missing directory.
 

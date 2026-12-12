@@ -12,6 +12,7 @@ import type {
   RunSkillSuggestion,
   RunSummary,
   SkillReviewDecision,
+  SkillTree,
   SimulationJobPayload,
   TherapyDefinition,
 } from '../types';
@@ -58,11 +59,12 @@ export const api = {
   // 1. 实验台
   getTherapies: () => request<TherapyDefinition[]>('/therapies'),
   getCases: () => request<CaseSummary[]>('/cases'),
-  getRuns: () => request<RunSummary[]>('/runs'),
+  getRuns: (signal?: AbortSignal) => request<RunSummary[]>('/runs', { signal }),
   getCleanupRuns: () => request<RunCleanupItem[]>('/run-cleanup'),
   deleteRun: (runId: string) =>
     request<{ run_id: string }>(`/runs/${encodeURIComponent(runId)}`, { method: 'DELETE' }),
-  getRunDetail: (runId: string) => request<RunDetail>(`/runs/${runId}`),
+  getRunDetail: (runId: string, signal?: AbortSignal) =>
+    request<RunDetail>(`/runs/${encodeURIComponent(runId)}?include_rollouts=false`, { signal }),
   getRunSkillSuggestions: (runId: string) =>
     request<RunSkillSuggestion[]>('/runs/' + encodeURIComponent(runId) + '/skill-suggestions'),
   decideRunSkillSuggestion: (runId: string, sessionIndex: number, suggestionIndex: number, decision: SkillReviewDecision) =>
@@ -80,7 +82,18 @@ export const api = {
         run_id: payload.resume_run_id,
       }),
     }),
-  getSimulationDefaults: () => request<{ max_turns_per_session: number; rft: { enabled: boolean; candidates: number } }>('/simulation-defaults'),
+  getSimulationDefaults: async () => {
+    // FastAPI serves the new assets immediately, but running workers and the
+    // API keep their previous Python code until the next restart.
+    const data = await request<{
+      seed?: number; session_count?: number; max_turns_per_session: number; session_turn_limits?: number[];
+      rft: { enabled: boolean; candidates: number };
+    }>('/simulation-defaults');
+    return {
+      ...data, seed: data.seed ?? 42, session_count: data.session_count ?? 3,
+      session_turn_limits: data.session_turn_limits ?? [], legacy: data.session_turn_limits == null,
+    };
+  },
   getJobs: (lane?: 'long' | 'short') =>
     request<JobItem[]>(lane ? `/jobs?lane=${lane}` : '/jobs'),
   getJob: (jobId: string) => request<JobItem>(`/jobs/${encodeURIComponent(jobId)}`),
@@ -138,7 +151,7 @@ export const api = {
     request<Course>(`/courses/${courseId}/close?reason=${encodeURIComponent(reason)}`, { method: 'POST' }),
 
   // 3. 技能实验室
-  getSkillTree: (therapy: string) => request<any>(`/skills/tree/${therapy}`),
+  getSkillTree: (therapy: string) => request<SkillTree>(`/skills/tree/${therapy}`),
 
   // 4. 评测中心与数据导出
   getComparisons: () => request<ComparisonRow[]>('/analytics/comparisons'),
@@ -162,39 +175,30 @@ export function subscribeSSE(
   stream: string,
   onEvent: (event: { seq: number; type: string; payload: any }) => void,
   onError?: (err: any) => void,
-  onOpen?: () => void
+  onOpen?: () => void,
+  afterSeq = 0,
 ): () => void {
-  const url = `${API_BASE}/events?stream=${encodeURIComponent(stream)}`;
-  const es = new EventSource(url);
-  let lastSeq = 0;
+  const query = new URLSearchParams({ stream, after_seq: String(afterSeq) });
+  const es = new EventSource(`${API_BASE}/events?${query}`);
+  let lastSeq = afterSeq;
+  es.onopen = () => onOpen?.();
 
-  es.onopen = () => {
-    if (onOpen) onOpen();
-  };
-
-  es.addEventListener('connected', () => {
-    if (onOpen) onOpen();
-  });
-
-  es.addEventListener('ping', () => {
-    if (onOpen) onOpen();
-  });
-
-  es.onmessage = (e) => {
-    try {
-      const payload = JSON.parse(e.data);
-      const seq = e.lastEventId ? parseInt(e.lastEventId, 10) : 0;
-      onEvent({ seq, type: e.type || 'message', payload });
-    } catch {
-      // ignore
-    }
-  };
-
+  function receive(event: MessageEvent, type: string) {
+    const seq = Number(event.lastEventId) || 0;
+    if (seq && seq <= lastSeq) return;
+    lastSeq = Math.max(lastSeq, seq);
+    let payload;
+    try { payload = JSON.parse(event.data); } catch { payload = event.data; }
+    onEvent({ seq, type, payload });
+  }
+  es.onmessage = event => receive(event, 'message');
   const eventTypes = [
     'job_enqueued',
     'job_requeued',
     'job_stopped',
     'job_cancelled',
+    'cancel_requested',
+    'stop_requested',
     'opening_requested',
     'course_closed',
     'simulation_progress',
@@ -202,6 +206,7 @@ export function subscribeSSE(
     'message_submitted',
     'counselor_replied',
     'session_closed',
+    'session_started',
     'close_requested',
     'operation_failed',
     'operation_succeeded',
@@ -209,25 +214,9 @@ export function subscribeSSE(
     'job_succeeded',
   ];
 
-  eventTypes.forEach((type) => {
-    es.addEventListener(type, (e: any) => {
-      try {
-        const payload = JSON.parse(e.data);
-        const seq = e.lastEventId ? parseInt(e.lastEventId, 10) : 0;
-        if (seq > 0 && seq <= lastSeq) return;
-        lastSeq = Math.max(lastSeq, seq);
-        onEvent({ seq, type, payload });
-      } catch {
-        onEvent({ seq: 0, type, payload: e.data });
-      }
-    });
-  });
-
-  es.onerror = (err) => {
-    if (onError) onError(err);
-  };
-
-  return () => {
-    es.close();
-  };
+  for (const type of eventTypes) {
+    es.addEventListener(type, event => receive(event as MessageEvent, type));
+  }
+  es.onerror = error => onError?.(error);
+  return () => es.close();
 }

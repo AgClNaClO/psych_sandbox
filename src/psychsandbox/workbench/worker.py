@@ -33,6 +33,7 @@ from .models import JobLane, JobResponse, SimulationJobPayload
 from .run_skill_suggestions import RunSkillSuggestions
 from .events import get_event_hub
 from .interactive import CourseManager, InteractiveRunner
+from ..datasets import CaseRepository
 from ..runtime import CounselingSandbox
 from ..runtime.progress import RunProgress, ScoringProgress, SimulationProgressTracker, TurnProgress
 from ..runtime.storage import SQLiteStore
@@ -63,6 +64,7 @@ class WorkbenchWorker:
         self.job_manager = JobManager(db_path)
         self.event_hub = get_event_hub(db_path)
         self.gateway_factory = gateway_factory or create_gateway
+        self._case_repository: CaseRepository | None = None
         self._running = False
         self._current_job: JobResponse | None = None
         self._stop_requested_for_job = False
@@ -97,24 +99,18 @@ class WorkbenchWorker:
                 )
                 execution_task = asyncio.create_task(self._execute_job(job))
 
-                done, pending = await asyncio.wait(
-                    [heartbeat_task, execution_task],
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-
-                if execution_task in done:
-                    heartbeat_task.cancel()
-                    try:
-                        await heartbeat_task
-                    except asyncio.CancelledError:
-                        pass
-                else:
-                    # 心跳协程先结束说明租约丢失或被取消
-                    execution_task.cancel()
-                    try:
-                        await execution_task
-                    except asyncio.CancelledError:
-                        pass
+                tasks = (heartbeat_task, execution_task)
+                try:
+                    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        if not task.cancelled():
+                            task.result()
+                finally:
+                    # Even cancellation of the scheduler must drain both tasks.
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
 
             except asyncio.CancelledError:
                 break
@@ -153,10 +149,7 @@ class WorkbenchWorker:
             else:
                 raise ValueError(f"Unknown job kind: {kind}")
         except asyncio.CancelledError:
-            if self.job_manager.mark_cancelled_job(job.job_id, job.attempt, self.worker_id):
-                if job.course_id and job.payload.get("operation_id"):
-                    self._fail_course_operation(job.course_id, job.payload["operation_id"], "Job cancelled", job)
-                self.event_hub.emit(f"job:{job.job_id}", "job_cancelled", {"job_id": job.job_id})
+            self._mark_cancelled(job)
             raise
         except Exception as exc:
             traceback.print_exc()
@@ -170,6 +163,17 @@ class WorkbenchWorker:
                         f"job:{job.job_id}", "job_requeued" if current.status == "queued" else "job_failed",
                         {"job_id": job.job_id, "error": str(exc)},
                     )
+
+        finally:
+            # A cancellation may arrive between the last heartbeat and the
+            # fenced result write. It must not leave the job running until expiry.
+            current = self.job_manager.get_job(job.job_id)
+            if current and current.status == "running" and current.cancel_requested:
+                self._mark_cancelled(job)
+
+    def _mark_cancelled(self, job: JobResponse) -> None:
+        if self.job_manager.mark_cancelled_job(job.job_id, job.attempt, self.worker_id):
+            self.event_hub.emit(f"job:{job.job_id}", "job_cancelled", {"job_id": job.job_id})
 
     def _release_ids(self, job: JobResponse, run_id: str | None = None) -> list[str]:
         conn = get_connection(self.db_path)
@@ -231,14 +235,17 @@ class WorkbenchWorker:
                     values[key] = original
         config = SandboxConfig.model_validate(values)
         gateway = self.gateway_factory()
-        sandbox = CounselingSandbox(config, gateway=gateway)
-
-        lab = SkillEvolutionLab(self.db_path, sandbox.config.project_root / "assets/skills/sect")
+        lab = SkillEvolutionLab(self.db_path, config.project_root / "assets/skills/sect")
         registry = lab.runtime_registry(config.project_root, self._release_ids(job, run_id))
         suggestions = RunSkillSuggestions(lab, config.project_root)
-        sandbox.registry = registry
-        sandbox.skill_catalog = SkillCatalog(registry)
-        sandbox.counselor.skill_catalog = sandbox.skill_catalog
+        raw_data_dir = config.project_root / "data"
+        if (self._case_repository is None
+                or self._case_repository.processed_dir != config.processed_dataset_dir
+                or self._case_repository.raw_data_dir != raw_data_dir):
+            self._case_repository = CaseRepository(
+                config.processed_dataset_dir, raw_data_dir=raw_data_dir, retain_profiles=False,
+            )
+        sandbox = CounselingSandbox(config, gateway=gateway, repository=self._case_repository, registry=registry)
 
         tracker = SimulationProgressTracker(session_count, candidates_total=config.rft.candidates if config.rft.enabled else 1)
         last_progress_at = 0.0
@@ -332,66 +339,30 @@ class WorkbenchWorker:
             if self.job_manager.complete_job(job.job_id, job.attempt, self.worker_id, res_dict):
                 self.event_hub.emit(f"job:{job.job_id}", "job_succeeded", res_dict)
 
-    def _fail_course_operation(self, course_id: str, operation_id: str, error: str, job: JobResponse) -> None:
-        conn = get_connection(self.db_path)
-        try:
-            with db_transaction(conn) as cur:
-                cur.execute("SELECT 1 FROM jobs WHERE job_id = ? AND attempt = ? AND lease_owner = ? AND status IN ('running', 'cancelled')", (job.job_id, job.attempt, self.worker_id))
-                if cur.fetchone() is None:
-                    return
-                cur.execute(
-                    """UPDATE course_operations
-                    SET status = 'failed', error = ?, updated_at = ?
-                    WHERE operation_id = ? AND course_id = ? AND status IN ('pending', 'running')""",
-                    (error, utc_now(), operation_id, course_id),
-                )
-                if cur.rowcount:
-                    cur.execute(
-                        """UPDATE course_sessions SET status = 'close_failed'
-                        WHERE course_id = ? AND status = 'closing' AND session_index = (
-                            SELECT session_index FROM course_operations WHERE operation_id = ?
-                            AND kind = 'close_session')""", (course_id, operation_id),
-                    )
-        except Exception as db_err:
-            print(f"[{self.worker_id}] 释放操作锁失败: {db_err}")
-        finally:
-            conn.close()
-        self.event_hub.emit(
-            f"course:{course_id}",
-            "operation_failed",
-            {"course_id": course_id, "operation_id": operation_id, "error": error},
-        )
-
     async def _run_course_job(self, job: JobResponse) -> None:
         payload = job.payload
         course_id = job.course_id or payload.get("course_id")
         operation_id = payload.get("operation_id")
 
-        try:
-            gateway = self.gateway_factory()
-            config = default_config()
-            lab = SkillEvolutionLab(self.db_path, config.project_root / "assets/skills/sect")
-            release_ids = self._release_ids(job)
-            course = CourseManager(self.db_path).get_course(course_id)
-            if course.skill_release_id:
-                release = lab.get_release(course.skill_release_id)
-                if not release or release.therapy != course.therapy:
-                    raise ValueError("Course skill release must match its therapy")
-                release_ids = [course.skill_release_id]
-            counselor = CounselorAgent(
-                gateway=gateway,
-                skill_catalog=SkillCatalog(lab.runtime_registry(config.project_root, release_ids)),
-                temperature=config.temperature_counselor,
-                skill_selection=config.skill_selection,
-                memory_view=config.memory_view,
-                control_temperature=config.temperature_control,
-            )
-            runner = InteractiveRunner(counselor=counselor, gateway=gateway, db_path=self.db_path)
-
-        except Exception as exc:
-            if course_id and operation_id:
-                self._fail_course_operation(course_id, operation_id, str(exc), job)
-            raise
+        gateway = self.gateway_factory()
+        config = default_config()
+        lab = SkillEvolutionLab(self.db_path, config.project_root / "assets/skills/sect")
+        release_ids = self._release_ids(job)
+        course = CourseManager(self.db_path).get_course(course_id)
+        if course.skill_release_id:
+            release = lab.get_release(course.skill_release_id)
+            if not release or release.therapy != course.therapy:
+                raise ValueError("Course skill release must match its therapy")
+            release_ids = [course.skill_release_id]
+        counselor = CounselorAgent(
+            gateway=gateway,
+            skill_catalog=SkillCatalog(lab.runtime_registry(config.project_root, release_ids)),
+            temperature=config.temperature_counselor,
+            skill_selection=config.skill_selection,
+            memory_view=config.memory_view,
+            control_temperature=config.temperature_control,
+        )
+        runner = InteractiveRunner(counselor=counselor, gateway=gateway, db_path=self.db_path)
 
         await runner.execute_operation(course_id=course_id, operation_id=operation_id,
                                        job_fence=(job.job_id, job.attempt, self.worker_id))

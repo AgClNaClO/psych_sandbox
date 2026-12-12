@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from contextlib import closing
 from typing import Any, Literal
 from pathlib import Path
 
@@ -29,7 +30,7 @@ from .models import (
     OperationResponse,
     CloseStepRecord,
 )
-from .events import get_event_hub
+from .events import append_event, get_event_hub
 from .job_manager import JobManager
 from ..agents.counselor import CounselorAgent
 from ..domain import (
@@ -99,6 +100,26 @@ class InteractiveSessionView:
         self.counselor_review = None
 
 
+_COURSE_QUERY = """
+SELECT c.*,
+       (SELECT COUNT(*) FROM course_sessions s
+        WHERE s.course_id=c.course_id AND s.status='closed') AS completed_sessions,
+       COALESCE((SELECT MAX(s.session_index) FROM course_sessions s
+                 WHERE s.course_id=c.course_id), 1) AS current_session
+FROM courses c"""
+
+
+def _operation_response(row) -> OperationResponse:
+    return OperationResponse(
+        **{key: row[key] for key in (
+            "operation_id", "course_id", "session_index", "kind", "status",
+            "expected_version", "error", "created_at", "updated_at",
+        )},
+        payload=json.loads(row["payload_json"] or "{}"),
+        result=json.loads(row["result_json"]) if row["result_json"] else None,
+    )
+
+
 class CourseManager:
     def __init__(self, db_path: str | None = None):
         self.db_path = db_path
@@ -119,14 +140,7 @@ class CourseManager:
             return None
         if (row["course_id"], row["session_index"], row["kind"]) != (course_id, session_index, kind):
             raise VersionConflictError("Operation id is already bound to another request")
-        return OperationResponse(
-            **{key: row[key] for key in (
-                "operation_id", "course_id", "session_index", "kind", "status",
-                "expected_version", "error", "created_at", "updated_at",
-            )},
-            payload=json.loads(row["payload_json"]),
-            result=json.loads(row["result_json"]) if row["result_json"] else None,
-        )
+        return _operation_response(row)
 
     @staticmethod
     def _check_session(cur, course_id: str, session_index: int, *, closing: bool = False) -> None:
@@ -174,53 +188,14 @@ class CourseManager:
             conn.close()
 
     def get_course(self, course_id: str) -> CourseResponse | None:
-        conn = get_connection(self.db_path)
-        try:
-            cur = conn.cursor()
-            cur.execute("SELECT * FROM courses WHERE course_id = ?", (course_id,))
-            row = cur.fetchone()
-            if not row:
-                return None
-            cur.execute(
-                "SELECT COUNT(*) AS cnt FROM course_sessions WHERE course_id = ? AND status = 'closed'",
-                (course_id,),
-            )
-            completed_cnt = cur.fetchone()["cnt"]
-            cur.execute(
-                "SELECT COALESCE(MAX(session_index), 1) AS cur_idx FROM course_sessions WHERE course_id = ?",
-                (course_id,),
-            )
-            cur_idx = cur.fetchone()["cur_idx"]
-
-            return CourseResponse(
-                course_id=row["course_id"],
-                therapy=row["therapy"],
-                title=row["title"],
-                input_mode=row["input_mode"],
-                roleplay_card=row["roleplay_card"],
-                status=row["status"],
-                close_reason=row["close_reason"],
-                skill_release_id=row["skill_release_id"],
-                prompt_tree_version=row["prompt_tree_version"],
-                config_hash=row["config_hash"],
-                version=row["version"],
-                created_at=row["created_at"],
-                updated_at=row["updated_at"],
-                completed_sessions=completed_cnt,
-                current_session=cur_idx,
-            )
-        finally:
-            conn.close()
+        with closing(get_connection(self.db_path)) as conn:
+            row = conn.execute(_COURSE_QUERY + " WHERE c.course_id=?", (course_id,)).fetchone()
+            return CourseResponse.model_validate(dict(row)) if row else None
 
     def list_courses(self) -> list[CourseResponse]:
-        conn = get_connection(self.db_path)
-        try:
-            cur = conn.cursor()
-            cur.execute("SELECT course_id FROM courses ORDER BY created_at DESC")
-            ids = [r["course_id"] for r in cur.fetchall()]
-            return [self.get_course(cid) for cid in ids if cid]
-        finally:
-            conn.close()
+        with closing(get_connection(self.db_path)) as conn:
+            rows = conn.execute(_COURSE_QUERY + " ORDER BY c.created_at DESC, c.rowid DESC")
+            return [CourseResponse.model_validate(dict(row)) for row in rows]
 
     def create_session(self, course_id: str, session_index: int | None = None) -> CourseSessionDetailResponse:
         conn = get_connection(self.db_path)
@@ -305,6 +280,7 @@ class CourseManager:
                         "UPDATE courses SET version = version + 1, updated_at = ? WHERE course_id = ?",
                         (now, course_id),
                     )
+                    append_event(cur, f"course:{course_id}", "session_started", {"session_index": session_index})
             return self.get_session_detail(course_id, session_index)
         finally:
             conn.close()
@@ -313,6 +289,10 @@ class CourseManager:
         conn = get_connection(self.db_path)
         try:
             cur = conn.cursor()
+            cur.execute("BEGIN")
+            event_seq = cur.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE stream=?", (f"course:{course_id}",),
+            ).fetchone()[0]
             cur.execute(
                 "SELECT * FROM course_sessions WHERE course_id = ? AND session_index = ?",
                 (course_id, session_index),
@@ -361,47 +341,15 @@ class CourseManager:
                 for r in cur.fetchall()
             ]
 
-            # 活跃与最近操作
-            cur.execute(
-                "SELECT * FROM course_operations WHERE course_id = ? AND session_index = ? ORDER BY created_at DESC",
-                (course_id, session_index),
-            )
-            op_rows = cur.fetchall()
-            active_op: OperationResponse | None = None
-            last_op: OperationResponse | None = None
-            if op_rows:
-                last_r = op_rows[0]
-                last_op = OperationResponse(
-                    operation_id=last_r["operation_id"],
-                    course_id=last_r["course_id"],
-                    session_index=last_r["session_index"],
-                    kind=last_r["kind"],
-                    status=last_r["status"],
-                    expected_version=last_r["expected_version"],
-                    payload=json.loads(last_r["payload_json"]) if last_r["payload_json"] else {},
-                    result=json.loads(last_r["result_json"]) if last_r["result_json"] else None,
-                    error=last_r["error"],
-                    created_at=last_r["created_at"],
-                    updated_at=last_r["updated_at"],
-                )
-                for r in op_rows:
-                    if r["status"] in ("pending", "running"):
-                        active_op = OperationResponse(
-                            operation_id=r["operation_id"],
-                            course_id=r["course_id"],
-                            session_index=r["session_index"],
-                            kind=r["kind"],
-                            status=r["status"],
-                            expected_version=r["expected_version"],
-                            payload=json.loads(r["payload_json"]) if r["payload_json"] else {},
-                            result=json.loads(r["result_json"]) if r["result_json"] else None,
-                            error=r["error"],
-                            created_at=r["created_at"],
-                            updated_at=r["updated_at"],
-                        )
-                        break
+            # Avoid loading an entire session's historical operation payloads on every poll.
+            query = "SELECT * FROM course_operations WHERE course_id=? AND session_index=? "
+            order = " ORDER BY created_at DESC, rowid DESC LIMIT 1"
+            keys = (course_id, session_index)
+            last = cur.execute(query + order, keys).fetchone()
+            active = cur.execute(query + "AND status IN ('pending','running')" + order, keys).fetchone()
 
             return CourseSessionDetailResponse(
+                event_seq=event_seq,
                 course_id=s_row["course_id"],
                 course_version=course_version,
                 session_index=s_row["session_index"],
@@ -416,8 +364,8 @@ class CourseManager:
                 closed_at=s_row["closed_at"],
                 messages=msgs,
                 close_steps=steps,
-                active_operation=active_op,
-                last_operation=last_op,
+                active_operation=_operation_response(active) if active else None,
+                last_operation=_operation_response(last) if last else None,
             )
         finally:
             conn.close()
@@ -504,19 +452,7 @@ class CourseManager:
                             metadata=json.loads(existing_msg["metadata_json"]),
                             created_at=existing_msg["created_at"],
                         ),
-                        OperationResponse(
-                            operation_id=existing_op["operation_id"],
-                            course_id=existing_op["course_id"],
-                            session_index=existing_op["session_index"],
-                            kind=existing_op["kind"],
-                            status=existing_op["status"],
-                            expected_version=existing_op["expected_version"],
-                            payload=json.loads(existing_op["payload_json"]),
-                            result=json.loads(existing_op["result_json"]) if existing_op["result_json"] else None,
-                            error=existing_op["error"],
-                            created_at=existing_op["created_at"],
-                            updated_at=existing_op["updated_at"],
-                        ),
+                        _operation_response(existing_op),
                     )
 
                 # 检查会谈与版本
@@ -531,23 +467,7 @@ class CourseManager:
                         f"Course version mismatch: current {c_row['version']} != expected {expected_version}"
                     )
 
-                cur.execute(
-                    "SELECT status FROM course_sessions WHERE course_id = ? AND session_index = ?",
-                    (course_id, session_index),
-                )
-                s_row = cur.fetchone()
-                if not s_row or s_row["status"] != "open":
-                    raise SessionClosedError(f"Session {session_index} is not open")
-
-                # 检查是否已有活跃操作
-                cur.execute(
-                    """SELECT operation_id FROM course_operations
-                    WHERE course_id = ? AND session_index = ? AND status IN ('pending', 'running')""",
-                    (course_id, session_index),
-                )
-                if cur.fetchone():
-                    raise OperationBusyError("Another operation is currently active in this session")
-
+                self._check_session(cur, course_id, session_index)
                 now = utc_now()
                 # 写入消息
                 cur.execute(
@@ -632,14 +552,6 @@ class CourseManager:
                 )
                 if cur.fetchone():
                     raise SessionClosedError("Opening is only allowed before the first message")
-
-                cur.execute(
-                    """SELECT operation_id FROM course_operations
-                    WHERE course_id = ? AND session_index = ? AND status IN ('pending', 'running')""",
-                    (course_id, session_index),
-                )
-                if cur.fetchone():
-                    raise OperationBusyError("Operation active")
 
                 now = utc_now()
                 cur.execute(

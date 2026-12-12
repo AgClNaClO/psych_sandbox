@@ -111,11 +111,11 @@ class SQLiteStore:
                 (selection.batch_id, run_id, selection.session_index, selection.model_dump_json()),
             )
 
-    def save_rollout_candidate(self, batch_id: str, index: int, payload: dict) -> None:
+    def save_rollout_candidate(self, batch_id: str, index: int, payload: dict | str) -> None:
         with self.connection:
             self.connection.execute(
                 "INSERT OR REPLACE INTO rollout_candidates VALUES (?,?,?)",
-                (batch_id, index, _json(payload)),
+                (batch_id, index, payload if isinstance(payload, str) else _json(payload)),
             )
 
     def load_rollout_batches(self, run_id: str) -> list[RolloutSelection]:

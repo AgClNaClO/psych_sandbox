@@ -6,7 +6,7 @@ import errno
 import os
 import time
 import weakref
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,8 +15,18 @@ from typing import Any
 from .artifacts import runtime_root
 
 
-_local_limits: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 current_request: ContextVar[RequestTiming | None] = ContextVar("request_timing", default=None)
+
+
+@dataclass
+class _LocalLimits:
+    shared: asyncio.Semaphore
+    scoring: asyncio.Semaphore
+
+
+# The loop keeps the limits alive while requests are outstanding. Weak values
+# avoid retaining a closed loop via a semaphore that has previously blocked.
+_local_limits: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 
 
 class RequestSlots:
@@ -26,17 +36,24 @@ class RequestSlots:
     Credentials are neither stored nor used to split a user's model allowance.
     """
 
-    def __init__(self, limit: int):
+    def __init__(self, limit: int, *, scoring: bool = False):
         project = Path(__file__).resolve().parents[2]
         self.directory = runtime_root(project) / ".model-request-slots" / "shared"
         self.limit = limit
+        self.scoring = scoring
 
     @asynccontextmanager
     async def acquire(self):
-        loop_limits = _local_limits.setdefault(asyncio.get_running_loop(), {})
-        key = (self.directory, self.limit)
-        semaphore = loop_limits.setdefault(key, asyncio.Semaphore(self.limit))
-        async with semaphore:
+        key = (asyncio.get_running_loop(), self.directory, self.limit)
+        limits = _local_limits.get(key)
+        if limits is None:
+            limits = _LocalLimits(asyncio.Semaphore(self.limit), asyncio.Semaphore(self.limit))
+            _local_limits[key] = limits
+        # A candidate can fan out into dozens of independent scale requests.
+        # Admit only one pool's worth at a time so the next dialogue turn can
+        # join the FIFO. Scoring alone can still occupy every HTTP slot.
+        admission = limits.scoring if self.scoring else nullcontext()
+        async with admission, limits.shared:
             self.directory.mkdir(parents=True, exist_ok=True)
             while True:
                 for index in range(self.limit):

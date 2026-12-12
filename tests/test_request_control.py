@@ -60,6 +60,27 @@ def metrics(directory):
             for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+@pytest.mark.asyncio
+async def test_scoring_backlog_admits_the_next_dialogue_without_stealing_a_slot(tmp_path):
+    dialogue = RequestSlots(1)
+    scoring = RequestSlots(1, scoring=True)
+    dialogue.directory = scoring.directory = tmp_path
+    order = []
+
+    async def take(slots, label):
+        async with slots.acquire():
+            order.append(label)
+
+    async with dialogue.acquire():
+        backlog = [asyncio.create_task(take(scoring, i)) for i in range(8)]
+        await asyncio.sleep(0)
+        reply = asyncio.create_task(take(dialogue, "reply"))
+        await asyncio.sleep(0)
+        assert not order
+    await asyncio.wait_for(asyncio.gather(*backlog, reply), timeout=3)
+    assert order == [0, "reply", *range(1, 8)]
+
+
 @pytest.mark.parametrize(("enabled", "limit"), [("1", 3), ("0", 1)])
 def test_actual_http_requests_share_slots_across_gateways_and_roles(tmp_path, monkeypatch, enabled, limit):
     monkeypatch.setenv("MODEL_MAX_CONCURRENCY", "3")
