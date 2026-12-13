@@ -20,7 +20,7 @@ from .artifacts import (
     create_artifact_dir, exclusive_run_dir, latest_data_dir, local_temp_dir, runtime_root,
     set_latest_data, write_json,
 )
-from .concurrency import model_concurrency
+from .concurrency import gather_and_drain, model_concurrency
 from .console import ProgressDisplay, enable_vt, progress_text
 from .runtime.progress import PHASE_LABELS, RunProgress, ScoringProgress, TurnProgress
 from .config import default_config
@@ -63,9 +63,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--root", type=Path, default=Path.cwd())
     commands = parser.add_subparsers(dest="command", required=True)
 
-    runs = commands.add_parser("runs", help="列出或按编号同步删除运行")
+    runs = commands.add_parser("runs", help="查看运行、统计缓存或按编号同步删除运行")
     run_commands = runs.add_subparsers(dest="runs_command", required=True)
     run_commands.add_parser("list", help="列出运行、目录及删除状态")
+    cache = run_commands.add_parser("cache", help="按模型和任务统计实际输入缓存命中率")
+    cache.add_argument("--run", required=True)
     delete = run_commands.add_parser("delete", help="默认只预览；--yes 确认删除")
     delete.add_argument("--run", required=True)
     delete.add_argument("--yes", action="store_true", help="确认永久删除该运行目录和关联数据库记录")
@@ -287,8 +289,7 @@ class _ConversionProgressRenderer:
         self.stream = stream if stream is not None else sys.stderr
         self._display = ProgressDisplay(self.stream)
         self.tty = self._display.tty
-        self._phase = None
-        self._bucket = -1
+        self._buckets = {}
         self._printed = 0.0
         self._width = 0
 
@@ -296,18 +297,15 @@ class _ConversionProgressRenderer:
         if not self.enabled:
             return
         key = (event.therapy, event.phase)
-        changed = key != self._phase
         ratio = min(1.0, event.completed / event.total) if event.total else 1.0
         bucket = int(ratio * 10)
         complete = event.completed >= event.total
         now = time.monotonic()
-        if not changed and not complete:
+        if key in self._buckets and not complete:
             if self.tty and now - self._printed < 0.1:
                 return
-            if not self.tty and bucket <= self._bucket:
+            if not self.tty and bucket <= self._buckets[key]:
                 return
-        if changed:
-            self.finish()
         phases = {"pilot": "试转换", "extract": "抽取", "compile": "编译病例",
                   "merge": "合并", "validate": "校验", "publish": "发布"}
         filled = int(ratio * 20)
@@ -328,7 +326,7 @@ class _ConversionProgressRenderer:
         else:
             self.stream.write(text + "\n")
         self.stream.flush()
-        self._phase, self._bucket, self._printed = key, bucket, now
+        self._buckets[key], self._printed = bucket, now
         if complete:
             self.finish()
 
@@ -463,6 +461,20 @@ def _clean_tests(args: argparse.Namespace, root: Path) -> int:
 def _runs(args: argparse.Namespace, root: Path) -> int:
     if args.runs_command == "clean-tests":
         return _clean_tests(args, root)
+    if args.runs_command == "cache":
+        from .artifacts import find_run_dir
+        from .runtime.cache_metrics import cache_report
+
+        try:
+            base = default_config(root).trace_dir
+            if base is None:
+                raise RuntimeError("运行时路径未解析")
+            report = cache_report(find_run_dir(base, args.run))
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"缓存统计失败：{exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({"run_id": args.run, **report}, ensure_ascii=False, indent=2))
+        return 0
     from .workbench.db import get_db_path
 
     config = default_config(root)
@@ -569,16 +581,21 @@ async def _convert_data(args: argparse.Namespace, root: Path) -> dict:
             )
             if not getattr(gateway, "models", {}).get("profile"):
                 raise RuntimeError("PROFILE_MODEL must be configured for schema-v4 conversion")
-            manifests = []
-            for therapy in therapies:
-                manifest = await convert_psycheval_extractive(
+            slots = asyncio.Semaphore(concurrency)
+
+            async def convert(therapy):
+                return await convert_psycheval_extractive(
                     source_dir, staging_root / "by_therapy" / therapy,
                     therapy=therapy, gateway=gateway,
                     temperature=config.temperature_control, concurrency=concurrency,
-                    progress_callback=progress,
+                    progress_callback=progress, extraction_slots=slots,
                     cache_dir=root / "data" / "processed" / ".psycheval-profile-cache" / therapy,
                 )
-                manifests.append(manifest)
+
+            if concurrency == 1:
+                manifests = [await convert(therapy) for therapy in therapies]
+            else:
+                manifests = await gather_and_drain(convert(therapy) for therapy in therapies)
             started = time.monotonic()
             progress(ConversionProgress("all", "merge", 0, 1))
             combined = merge_therapy_conversions(staging_root, manifests)

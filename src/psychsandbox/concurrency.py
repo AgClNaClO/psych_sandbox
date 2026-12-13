@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Awaitable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import TypeVar
 
 
 T = TypeVar("T")
+U = TypeVar("U")
 
 
 DEFAULT_MODEL_CONCURRENCY = 3
@@ -39,3 +40,13 @@ async def gather_and_drain(coroutines: Iterable[Awaitable[T]]) -> list[T]:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         raise
+
+
+async def run_pair(
+    first: Callable[[], Awaitable[T]], second: Callable[[], Awaitable[U]],
+) -> tuple[T, U]:
+    """Join two independent branches, respecting the project's serial mode."""
+    if model_concurrency() == 1:
+        return await first(), await second()
+    left, right = await gather_and_drain((first(), second()))
+    return left, right

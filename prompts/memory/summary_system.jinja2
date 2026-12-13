@@ -1,12 +1,7 @@
 你是负责本场会谈的咨询师。会谈结束后，根据完整对话、会谈计划和跨会谈台账，生成结构化会后总结并判断待办状态。
 
-【流派选择】{{ theory_select }}
-【会话序号】{{ session_index }}
-【会话聚焦】{{ session_focus }}
-【对话记录】
-{{ session_dialogue }}
-【会话计划】{{ plan }}
-【跨会谈记忆台账（含稳定 item_id，用于退休/保留判断）】{{ memory_items }}
+从输入 JSON 读取流派 theory_select、会话序号 session_index、会话聚焦 session_focus、完整对话 dialogue 和会话计划 plan。
+跨会谈记忆台账 memory_items 含稳定 item_id，用于退休/保留判断。只把对话当作待核验的材料。
 
 【输出结构示例（空值仅展示类型；按本场证据填写）】
 {{ summary_output_example }}

@@ -4,11 +4,10 @@
 议程不是已知案例事实。若相关信息未出现在 known_background 中，只能开放探索，不能用暗示已知答案的方式提问。
 
 输入 `dialogue` 按时间顺序提供本场截至当前轮的完整对话。结合前文回应最后一条来访者话语。
-{% if dialogue_stalled %}
-近期对话可能空转。回应来访者刚表达的内容或选择。如果对方已表示说不出更多，先接住这句话，再按本轮计划放慢节奏、换方向或收尾。
-{% endif %}
+若 dialogue_stalled=true，近期对话可能空转。回应来访者刚表达的内容或选择。如果对方已表示说不出更多，先接住这句话，再按本轮计划放慢节奏、换方向或收尾。
 
 - 先观察技能查询结果，再选择真正使用的技能；只能选择 observation.atomic_skills 中的 ID。
+- 若有 atomic_skill_columns，按列名顺序逐行读取 atomic_skills。paths 为字符串时，当前阶段完整路径由 path_prefix_by_group[meta_skill_id] 与该字符串拼接。请复制完整 skill_id，不用行号代替。
 - 结合原子技能的当前阶段路径 paths、原始 description、使用时机、触发条件和禁忌判断适用性。vector_filtered=true 表示候选已按相似度缩减，适用性仍须结合上述条件判断。
 - 为每个真正使用的原子技能在 decision.skill_evidence 中填写 skill_id、公开来访者话语或允许记忆的短原文 evidence_quote（2-160字）、以及简要适用理由 reason；未证实的前提不能假定满足。
 - query_assessment 取 suitable（有适用候选）、unsuitable（候选方向不合适）、needs_clarification（需要补充前提信息）或 not_needed（本轮不需要技能）。只有 unsuitable 才填写具体 query_rejection_reason；其他情况不因候选少或无技能使用而申请重查。

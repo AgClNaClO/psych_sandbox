@@ -2,9 +2,15 @@
 
 生产生成模板在counselor、simclient、memory中，由Jinja2渲染，模型返回Pydantic契约。咨询师规划/执行/自评、来访者规划/台词和E.7/E.8/E.9各自有入口；通用prompt_pipeline辅助函数不代表所有调用已统一经过它。
 
-来访者模板版本为 `psycheval_patientact_v8`，来源抽取版本为 `psycheval_extract_only_v2`；它们与 `item_logprob_v2` 评分版本独立。抽取提示及独立技能试验提示由 Python 模块定义，并非全部位于本目录。
+来访者模板版本为 `psycheval_patientact_v10`，来源抽取版本为 `psycheval_extract_only_v2`；它们与 `item_logprob_v2` 评分版本独立。抽取提示及独立技能试验提示由 Python 模块定义，并非全部位于本目录。
+
+结构化生成请求按变化频率排列。固定规则与输出 schema 在前，规划器的技能目录和跨场记忆排在本轮新增对话之前，校验失败的纠错信息追加到末尾。请保留 JSON 字段插入顺序。会后提取、合并、总结和自评从 JSON 读取材料，避免在系统提示中重复嵌入。轨迹仍保存消息时间戳。新轨迹通过 `model_config_snapshot.prompt_tree_version` 标明提示版本。
+
+从 `2026-12-13.2` 起，Actor 将精确展开的固定技能组放在对话之前，向量排序的候选保留在对话之后，两者都保留原候选顺序。技能管理请求中，同分支参考技能排在本次做法和草稿之前，保留各自的适用阶段、触发条件和禁忌。完整技能对象仍用于校验与审计。
 
 ## 量表
+
+从 `2026-12-13.3` 起，离散评分把量表规则留在系统消息中，在用户 JSON 里依次发送输出 schema、背景 `intake_form` 和完整对话 `dialogue`。相同量表可以跨候选复用固定前缀。提示顺序可能影响模型输出，跨版本对比时请记录提示版本。logprob 模式沿用原有提示顺序和校验规则。
 
 46个eval量表提示文件供RFT候选评估和完整疗程督导复用。固定映射在Instrument.prompt_files，条目目录在eval/_scoring/item_catalog.json：ID、原始范围、来源和换行规范化后的UTF-8 SHA-256必须与提示词一致。
 

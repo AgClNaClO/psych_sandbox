@@ -387,6 +387,13 @@ def test_default_scoring_keeps_the_item_average(root):
     assert score.score == pytest.approx(10.0)
     assert score.item_scores == {"1": 5.0, "2": 5.0, "3": 5.0}
     assert gateway.rating_calls == []
+    first = gateway.structured_calls[0]
+    asyncio.run(_supervisor(root, gateway)._score(_wai(), "背景", "另一段对话"))
+    second = gateway.structured_calls[1]
+    assert first["input_payload"] == {"intake_form": "背景", "dialogue": "对话"}
+    assert second["input_payload"] == {"intake_form": "背景", "dialogue": "另一段对话"}
+    assert first["system_prompt"] == second["system_prompt"]
+    assert "WAI" in first["system_prompt"]
 
 
 def test_disabled_config_keeps_the_item_average(root):

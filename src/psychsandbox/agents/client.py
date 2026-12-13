@@ -7,6 +7,9 @@ from ..client_simulation.prompts import (
     CLIENT_PLANNER_TEMPLATE,
     CLIENT_PROMPT_VERSION as CLIENT_PROMPT_VERSION,
     CLIENT_UTTERANCE_TEMPLATE,
+    planning_profile,
+    recent_dialogue,
+    signal_history,
 )
 from ..domain import (
     ClientBehaviorType,
@@ -64,18 +67,14 @@ class ClientAgent:
         turn_index: int,
     ) -> ClientTurnSignal:
         input_payload = {
-            "private_client_profile": profile.model_dump(mode="json"),
+            "private_client_profile": planning_profile(profile),
             "private_simulation_modifiers": profile.simulation_config.modifiers(),
             "attachment_conditioning": profile.attachment_conditioning(),
+            "recent_messages": recent_dialogue(recent_messages, counselor_message),
             "simulation_state": state.model_dump(mode="json"),
             "counselor_message": counselor_message,
-            "recent_messages": [
-                item.model_dump(mode="json") for item in recent_messages[-8:]
-            ],
             "disclosure_decision": disclosure.model_dump(mode="json"),
-            "recent_signals": [
-                item.model_dump(mode="json") for item in recent_signals[-3:]
-            ],
+            "recent_signals": signal_history(recent_signals),
             "turn_index": turn_index,
         }
         result = await self.gateway.complete_structured(
@@ -220,15 +219,13 @@ class ClientAgent:
                 key: value for key, value in profile.simulation_config.modifiers().items()
                 if key in {"expression_length", "interaction_initiation", "abstract_reflection", "conflict_softening"}
             },
-            "simulation_state": state.model_dump(mode="json"),
-            "counselor_message": counselor_message,
-            "recent_messages": [
-                item.model_dump(mode="json") for item in recent_messages[-8:]
-            ],
             "known_memories": [
                 item.model_dump(mode="json")
                 for item in (known_memories or [])[-12:]
             ],
+            "recent_messages": recent_dialogue(recent_messages, counselor_message),
+            "simulation_state": state.model_dump(mode="json"),
+            "counselor_message": counselor_message,
             "available_memories": [
                 item.model_dump(mode="json")
                 for item in disclosure.retrieved

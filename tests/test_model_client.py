@@ -59,6 +59,67 @@ def _gateway(tmp_path, responses: list[str]) -> tuple[
     return gateway, completions
 
 
+def test_structured_requests_share_schema_and_dialogue_prefix_without_audit_times(tmp_path):
+    gateway, completions = _gateway(tmp_path, ['{"value": 1}', '{"value": 2}'])
+    gateway.json_schema_roles = set()
+    gateway.json_object_roles = {"counselor"}
+    message = {"turn_index": 1, "role": "client", "content": "保留 原话", "created_at": "T1"}
+    next_message = {**message, "turn_index": 2, "content": "继续", "created_at": "T2"}
+    for history in ([message], [{**message, "created_at": "T3"}, next_message]):
+        asyncio.run(gateway.complete_structured(
+            role="counselor", system_prompt="JSON",
+            input_payload={"dialogue": history, "turn": len(history)},
+            output_schema=ExampleOutput, temperature=0,
+        ))
+
+    first, second = [req["messages"][1]["content"] for req in completions.calls]
+    assert first.startswith('{"output_schema":')
+    assert second.startswith(first.split('],"turn"')[0] + ',')
+    assert json.loads(second)["dialogue"] == [
+        {"turn_index": 1, "role": "client", "content": "保留 原话"},
+        {"turn_index": 2, "role": "client", "content": "继续"},
+    ]
+    assert message["created_at"] == "T1"
+
+
+def test_actor_wire_rows_round_trip_paths_order_ids_and_restrictions(tmp_path):
+    from psychsandbox.domain import CounselorActorOutput
+
+    skills = [
+        {"skill_id": sid, "meta_skill_id": parent, "paths": paths,
+         "description": "逐字保留", "contraindications": ["禁忌"], "triggers": ["触发条件"]}
+        for sid, parent, paths in (
+            ("A9", "A", {"s": "根 / 上级 / 九"}),
+            ("B4", "B", {"old": "保留其他阶段"}),
+            ("A2", "A", {"s": "根 / 上级 / 二"}),
+            ("B3", "B", {"s": "上级 / 三"}),
+            ("C1", "C", {"s": "甲 / 一"}),
+            ("C2", "C", {"s": "乙 / 二"}),
+        )
+    ]
+    payload = {"session_stage": "s", "observation": {"atomic_skills": skills, "vector_filtered": True}}
+    saved = json.loads(json.dumps(payload))
+    gateway, completions = _gateway(tmp_path, [json.dumps({
+        "decision": {"assessment": "a", "state_observation": "b", "strategy": "c"},
+        "response": "r",
+    })])
+    asyncio.run(gateway.complete_structured(
+        role="counselor", system_prompt="JSON", input_payload=payload,
+        output_schema=CounselorActorOutput, temperature=0,
+    ))
+    obs = json.loads(completions.calls[0]["messages"][1]["content"])["observation"]
+    assert obs["vector_filtered"]
+    assert obs["path_prefix_by_group"] == {"A": "根 / 上级 / "}
+    restored = []
+    for row in obs["atomic_skills"]:
+        item = dict(zip(obs["atomic_skill_columns"], row, strict=True))
+        if isinstance(item["paths"], str):
+            item["paths"] = {"s": obs["path_prefix_by_group"][item["meta_skill_id"]] + item["paths"]}
+        restored.append(item)
+    assert restored == skills
+    assert payload == saved
+
+
 def test_api_gateway_uses_json_schema(tmp_path):
     gateway, completions = _gateway(tmp_path, ['{"value": 7}'])
 

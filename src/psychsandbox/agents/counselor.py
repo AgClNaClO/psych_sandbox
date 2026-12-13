@@ -48,13 +48,14 @@ class CounselorAgent:
         skill_selection: SkillSelectionConfig | None = None,
         memory_view: MemoryViewConfig | None = None,
         control_temperature: float = 0.0,
+        candidate_filter: SkillCandidateFilter | None = None,
     ) -> None:
         self.gateway = gateway
         self.skill_catalog = skill_catalog or SkillCatalog(SkillRegistry())
         self.temperature = temperature
         self.control_temperature = control_temperature
         self.dialogue_guard = dialogue_guard or DialogueLoopGuard()
-        self.candidate_filter = SkillCandidateFilter(
+        self.candidate_filter = candidate_filter or SkillCandidateFilter(
             gateway, skill_selection or SkillSelectionConfig()
         )
         self.memory_view = MemoryViewBuilder(memory_view or MemoryViewConfig())
@@ -74,6 +75,7 @@ class CounselorAgent:
         """Build the strict counselor view; a full ClientProfile never enters it."""
         therapy_profile = get_therapy_profile(plan.therapy)
         allowed_memory = self._allowed_memory_payload(memory)
+        background = allowed_memory.pop("known_background")
         return {
             "therapy": plan.therapy,
             "therapy_name": therapy_profile.display_name,
@@ -81,11 +83,9 @@ class CounselorAgent:
             "stage_goals": list(therapy_profile.stage_goals[plan.stage]),
             "session_stage": plan.stage.value,
             "session_index": plan.session_index,
-            "objectives": plan.objectives,
             "strategy_from_previous_review": plan.strategy,
             "target_meta_skill_ids": plan.target_meta_skill_ids,
             "forbidden_actions": plan.forbidden_actions,
-            "known_background": allowed_memory.pop("known_background"),
             "session_agenda": {
                 "objectives": plan.objectives,
                 "instruction": (
@@ -93,7 +93,10 @@ class CounselorAgent:
                     "known_background，必须用开放式探索，不得按已知事实发问。"
                 ),
             },
+            # A newly disclosed fact can change the background during a session.
+            # Keep the stable cross-session memory ahead of that boundary.
             "session_memory": allowed_memory,
+            "known_background": background,
             "dialogue": dialogue,
             "risk_level": risk.level.value,
             "counselor_turn_count": counselor_turn_count,
@@ -216,11 +219,11 @@ class CounselorAgent:
             if item.meta_skill_id not in excluded_meta_ids
         ]
         planning_payload = {
-            **context,
             "meta_skill_catalog": [
                 item.model_dump(mode="json", exclude={"therapy", "stages", "source"})
                 for item in meta_catalog
             ],
+            **context,
             "previous_query_rejection": previous_rejection,
         }
         planning_result = await self.gateway.complete_structured(
@@ -285,12 +288,16 @@ class CounselorAgent:
             paths = skill["paths"]
             if paths.get(stage):
                 skill["paths"] = {stage: paths[stage]}
-        actor_payload = {
-            **context,
-            "planning": planning.model_dump(mode="json"),
-            "observation": actor_observation,
-            "query_retry_available": retry_available,
-        }
+        # Exact groups repeat across turns and candidates. Vector-ranked lists
+        # change with the query, so keep the growing dialogue ahead of those.
+        actor_payload = {}
+        for key, value in context.items():
+            if key == "dialogue" and observation.atomic_skills and not observation.vector_filtered:
+                actor_payload["observation"] = actor_observation
+            actor_payload[key] = value
+        actor_payload.setdefault("observation", actor_observation)
+        actor_payload["planning"] = planning.model_dump(mode="json")
+        actor_payload["query_retry_available"] = retry_available
         result = await self.gateway.complete_structured(
             role="counselor",
             system_prompt=self._system_prompt(
@@ -373,7 +380,7 @@ class CounselorAgent:
             ),
             "current_goal": planning.current_goal[:300],
             "selection_evidence": [item.evidence_quote for item in planning.selection_evidence],
-            "session_objectives": [str(item)[:160] for item in context.get("objectives", [])[:4]],
+            "session_objectives": [str(item)[:160] for item in context["session_agenda"]["objectives"][:4]],
             "recent_client_messages": [
                 str(item.get("content", ""))[:500]
                 for item in dialogue[-6:]
@@ -416,17 +423,21 @@ class CounselorAgent:
             risk=low_risk,
         )
         review_payload = {
+            "next_meta_skill_catalog": [
+                item.model_dump(mode="json", exclude={"therapy", "stages", "source"})
+                for item in next_meta
+            ],
             "session_plan": self._safe_plan_payload(session.plan),
             "session_summary": session.summary,
             "dialogue": [item.model_dump(mode="json") for item in session.messages],
             "counselor_decisions": [
-                item.model_dump(mode="json") for item in session.decisions
+                # Skill-level citations belong to the selection audit. Review
+                # objectives against the dialogue itself, not prior quotations.
+                item.model_dump(mode="json", exclude={"skill_evidence"})
+                for item in session.decisions
             ],
             "allowed_memory": self._allowed_memory_payload(memory),
             "baseline_next_plan": self._safe_plan_payload(baseline_next),
-            "next_meta_skill_catalog": [
-                item.model_dump(mode="json") for item in next_meta
-            ],
         }
         result = await self.gateway.complete_structured(
             role="counselor",

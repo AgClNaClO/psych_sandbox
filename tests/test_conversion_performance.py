@@ -198,13 +198,16 @@ def test_cli_converts_all_therapies_with_progress_and_retains_previous(root, tmp
     assert cli.main() == 0
     captured = capsys.readouterr()
     assert json.loads(captured.out)["case_count"] == 341
+    assert gateway.peak == 3
     assert "试转换" in captured.err and "100.0%" in captured.err and "发布" in captured.err
     assert len(CaseRepository.from_project(tmp_path).list()) == 341
     [run_dir] = (tmp_path / "runs" / "runtime").glob("*__data-convert__*")
     metadata = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
     assert metadata["status"] == "completed"
     assert (Path(metadata["previous_processed_backup"]) / "previous.txt").read_text() == "keep previous corpus"
-    phases = [json.loads(line)["phase"] for line in (run_dir / "progress.jsonl").read_text(encoding="utf-8").splitlines()]
+    events = [json.loads(line) for line in (run_dir / "progress.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert {e["therapy"] for e in events[:5]} == {"bt", "cbt", "het", "pdt", "pmt"}
+    phases = [event["phase"] for event in events]
     assert phases[-6:] == ["merge", "merge", "validate", "validate", "publish", "publish"]
 
 

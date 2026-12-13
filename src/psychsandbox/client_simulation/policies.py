@@ -19,6 +19,7 @@ from ..domain import (
     TrustChange,
 )
 from ..domain.models import StrictModel
+from .prompts import planning_profile, recent_dialogue, signal_history
 
 if TYPE_CHECKING:
     from ..agents.client import ClientAgent
@@ -135,17 +136,13 @@ class FaithfulPatientActPolicy:
 
     async def plan_turn(self, turn: ClientPolicyInput) -> ClientTurnSignal:
         base = {
-            "private_client_profile": turn.profile.model_dump(mode="json"),
+            "private_client_profile": planning_profile(turn.profile),
             "private_simulation_modifiers": turn.profile.simulation_config.modifiers(),
+            "recent_messages": recent_dialogue(turn.recent_messages, turn.counselor_message),
             "simulation_state": turn.state.model_dump(mode="json"),
             "counselor_message": turn.counselor_message,
-            "recent_messages": [
-                item.model_dump(mode="json") for item in turn.recent_messages[-8:]
-            ],
             "disclosure_decision": turn.disclosure.model_dump(mode="json"),
-            "recent_signals": [
-                item.model_dump(mode="json") for item in turn.recent_signals[-3:]
-            ],
+            "recent_signals": signal_history(turn.recent_signals),
             "turn_index": turn.turn_index,
         }
         reaction = await self._decide(base, "reaction", ReactionDecision)
@@ -196,13 +193,11 @@ class FaithfulPatientActPolicy:
     ) -> ClientTurnSignal:
         trust = await self._decide(
             {
-                "simulation_state": turn.state.model_dump(mode="json"),
                 "interaction_prior": turn.profile.interaction_prior.model_dump(mode="json"),
                 "attachment_conditioning": turn.profile.attachment_conditioning(),
+                "recent_messages": recent_dialogue(turn.recent_messages, turn.counselor_message),
+                "simulation_state": turn.state.model_dump(mode="json"),
                 "counselor_message": turn.counselor_message,
-                "recent_messages": [
-                    item.model_dump(mode="json") for item in turn.recent_messages[-8:]
-                ],
                 "accepted_client_response": generation.utterance,
                 "turn_signal": signal.model_dump(mode="json", exclude={"rationale"}),
             },

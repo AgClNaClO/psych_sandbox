@@ -321,6 +321,32 @@ def test_generation_failure_is_resampled_and_replacement_can_win(setup):
     assert selection.candidates[3].status == "selected"
 
 
+def test_multiple_failed_draws_are_replaced_in_one_bounded_wave(setup):
+    _, _, plan, _, _, _ = setup
+    entered = []
+    both = asyncio.Event()
+
+    async def generate(index, memory, state, checkpoint):
+        if index <= 2:
+            raise RuntimeError("transient failure")
+        if index > 3:
+            entered.append(index)
+            if len(entered) == 2:
+                both.set()
+            await asyncio.wait_for(both.wait(), 2)
+        return session_for(index, plan, state)
+
+    class ReplacementJudge(Judge):
+        async def evaluate(self, session, case, memory_before):
+            session.safety_verdict = SessionSafetyVerdict(session_index=session.session_index, passed=True)
+            return report_for(session, 4 + int(session.session_id.split("-")[-1]))
+
+    runner = runner_for(setup, ReplacementJudge(), resample_limit=2, concurrency=2)
+    session, _ = asyncio.run(run(runner, setup, generate))
+    assert entered == [4, 5]
+    assert session.rollout_selection.winner_index == 5
+
+
 def test_resample_is_bounded_by_limit(setup):
     _, _, plan, _, _, _ = setup
     judge = Judge()
@@ -352,8 +378,9 @@ def test_scoring_failure_is_resampled_when_eligible_insufficient(setup):
     async def generate(index, memory, state, checkpoint):
         return session_for(index, plan, state)
 
-    session, _ = asyncio.run(run(runner_for(setup, judge, resample_limit=1), setup, generate))
+    session, _ = asyncio.run(run(runner_for(setup, judge, resample_limit=2), setup, generate))
     selection = session.rollout_selection
+    assert len(selection.candidates) == 4  # Two failed scores, only one missing eligible draw.
     assert selection.candidates[0].status == "scoring_failed"
     assert selection.candidates[2].status == "scoring_failed"
     assert selection.winner_index == 4
@@ -446,7 +473,7 @@ class RolloutGateway(DeterministicGateway):
         if schema is ScaleItems:
             if self.fail_judge:
                 raise RuntimeError("judge temporarily unavailable")
-            dialogue = kwargs["system_prompt"]
+            dialogue = kwargs["input_payload"]["dialogue"]
             match = re.search(r"离线样本 (\d+)", dialogue)
             number = int(match.group(1)) if match else 0
             score = 5.0 if number % 2 == 0 else 4.0

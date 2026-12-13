@@ -355,7 +355,8 @@ def test_legacy_memory_drops_preloaded_style_and_demands_before_replay():
     assert any("dialogue replay" in item for item in memory.migration_warnings)
 
 
-def test_counselor_uses_plan_then_react_observation(root, sample_case):
+@pytest.mark.parametrize("threshold", [24, 2000])
+def test_counselor_uses_plan_then_react_observation(root, sample_case, threshold):
     plan = sample_case.global_plan[0].model_copy(update={
         "session_index": 2,
         "objectives": ["核对这周的睡眠安排"],
@@ -376,7 +377,7 @@ def test_counselor_uses_plan_then_react_observation(root, sample_case):
     catalog = SkillCatalog(SkillRegistry.from_project(root))
     risk = RiskAssessment(level=RiskLevel.LOW)
     result = asyncio.run(CounselorAgent(
-        gateway, catalog,
+        gateway, catalog, skill_selection=SkillSelectionConfig(vector_threshold=threshold),
     ).respond(
         memory=memory,
         plan=plan,
@@ -394,11 +395,15 @@ def test_counselor_uses_plan_then_react_observation(root, sample_case):
         assert payload["dialogue"] == dialogue
         assert payload["known_background"]["main_problem"] == "担心睡眠不足"
         assert payload["session_agenda"]["objectives"] == plan.objectives
+        assert "objectives" not in payload
+        assert list(payload).index("session_memory") < list(payload).index("known_background")
         assert payload["session_memory"]["session_recaps"][0]["summary"] == "记录一周的睡眠"
         for text in ("担心睡眠不足", plan.objectives[0], "记录一周的睡眠"):
             assert text not in request["system_prompt"]
 
     planner_catalog = gateway.requests[0]["input_payload"]["meta_skill_catalog"]
+    keys = list(gateway.requests[0]["input_payload"])
+    assert keys.index("meta_skill_catalog") < keys.index("dialogue")
     assert planner_catalog == [
         {
             "meta_skill_id": item.meta_skill_id,
@@ -409,6 +414,11 @@ def test_counselor_uses_plan_then_react_observation(root, sample_case):
         for item in catalog.available_meta(plan=plan, risk=risk)
     ]
     actor_skills = gateway.requests[1]["input_payload"]["observation"]["atomic_skills"]
+    actor_keys = list(gateway.requests[1]["input_payload"])
+    assert actor_keys.index("observation") < actor_keys.index("planning")
+    if threshold == 2000:
+        assert not result.observation.vector_filtered
+        assert actor_keys.index("observation") < actor_keys.index("dialogue")
     assert all(item["paths"] and "brief_description" not in item for item in actor_skills)
     for item, skill in zip(actor_skills, result.observation.atomic_skills, strict=True):
         for field in (
@@ -546,6 +556,8 @@ def test_rejected_query_retries_once_and_excludes_entire_previous_group(
     assert first.rejection_reason not in gateway.requests[2]["system_prompt"]
     assert gateway.requests[3]["input_payload"]["query_retry_available"] is False
     actor_observation = gateway.requests[3]["input_payload"]["observation"]
+    actor_keys = list(gateway.requests[3]["input_payload"])
+    assert actor_keys.index("dialogue") < actor_keys.index("observation") < actor_keys.index("planning")
     assert actor_observation["vector_filtered"] is True
     assert "embedding_model" not in actor_observation
     assert "similarity_scores" not in actor_observation
@@ -647,6 +659,48 @@ def test_vector_filter_ranks_cosine_and_caches_only_skill_vectors(selection_cata
     assert len(gateway.requests[2]) == 4
 
 
+@pytest.mark.parametrize("cancel_owner", [False, True])
+def test_parallel_skill_vectors_keep_queries_independent(selection_catalog, sample_case, cancel_owner):
+    requests = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class Gateway(DeterministicGateway):
+        async def embed_texts(self, texts):
+            requests.append(texts)
+            if texts[0] == "first":
+                await release.wait()
+            elif texts[0] == "second":
+                started.set()
+            return [[0., 1.] if text == "second" else [1., 0.] for text in texts]
+
+    shared = SkillCandidateFilter(Gateway(), SkillSelectionConfig(vector_threshold=2, vector_top_k=2))
+    observation = _selection_observation(selection_catalog, sample_case)
+    stage = sample_case.global_plan[0].stage.value
+
+    async def run():
+        first = asyncio.create_task(shared.narrow(observation, query="first", stage=stage))
+        second = asyncio.create_task(shared.narrow(observation, query="second", stage=stage))
+        await asyncio.wait_for(started.wait(), 2)
+        assert requests[1] == ["second"]
+        assert not second.done()
+        if cancel_owner:
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        else:
+            release.set()
+            assert set((await first).similarity_scores.values()) == {1.0}
+        other = await asyncio.wait_for(second, 2)
+        assert set(other.similarity_scores.values()) == {0.0}
+
+    asyncio.run(run())
+    assert len(requests) == (3 if cancel_owner else 2)
+    if cancel_owner:
+        assert requests[2] == requests[0][1:]
+    assert len(shared._vectors) == 3 and not shared._pending
+
+
 @pytest.mark.parametrize("vectors", [
     [[1., 0.]],
     [[1., 0.], [1.], [1., 0.], [1., 0.]],
@@ -670,10 +724,26 @@ def test_vector_filter_rejects_invalid_embeddings(selection_catalog, sample_case
 
 
 def test_client_prompts_are_versioned_and_reexported():
-    assert CLIENT_PROMPT_VERSION == "psycheval_patientact_v8"
+    assert CLIENT_PROMPT_VERSION == "psycheval_patientact_v10"
     assert CLIENT_PROMPT_VERSION == CANONICAL_CLIENT_PROMPT_VERSION
     assert CLIENT_PLANNER_TEMPLATE == "simclient/planner_system.jinja2"
     assert CLIENT_UTTERANCE_TEMPLATE == "simclient/utterance_system.jinja2"
+
+
+def test_client_recent_window_removes_only_the_current_counselor_line():
+    from psychsandbox.client_simulation.prompts import recent_dialogue
+    from psychsandbox.domain import Message
+
+    history = [
+        Message(session_index=2, turn_index=i, role="client" if i % 2 else "counselor", content="同一句")
+        for i in range(1, 11)
+    ]
+    previous = recent_dialogue(history, "同一句")
+    assert [m["turn_index"] for m in previous] == list(range(3, 10))
+    assert previous[-1] == {"turn_index": 9, "role": "client", "content": "同一句"}
+    assert len(recent_dialogue(history[:-1], "同一句")) == 8
+    assert len(recent_dialogue(history, "不同的咨询师消息")) == 8
+    assert len(history) == 10
 
 
 def test_client_planner_prompt_contract():
@@ -789,6 +859,15 @@ def test_client_two_stage_calls_and_strict_utterance_payload(sample_case):
     assert gateway.calls == [ClientTurnSignal, ClientUtterance]
     assert "ClientTurnSignal" in gateway.requests[0]["system_prompt"]
     assert "ClientUtterance" in gateway.requests[1]["system_prompt"]
+    assert "最近怎么样？" not in gateway.requests[1]["system_prompt"]
+    assert gateway.requests[1]["input_payload"]["counselor_message"] == "最近怎么样？"
+    private = gateway.requests[0]["input_payload"]["private_client_profile"]
+    assert "evidence_nodes" not in private
+    assert private["theory"] == sample_case.profile.theory
+    for item, fact in zip(private["disclosure_items"], sample_case.profile.disclosure_items, strict=True):
+        assert item["item_id"] == fact.item_id and item["content"] == fact.content
+        assert item["trust_tier"] == fact.trust_tier.value
+        assert not {"evidence_ids", "activation_tags", "activation_examples", "session_scope", "depends_on"} & item.keys()
     assert generation.utterance
     assert metadata["retry_count"] == 0
     assert "session_plan" not in payload

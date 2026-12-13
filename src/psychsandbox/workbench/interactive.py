@@ -5,7 +5,7 @@
 2. 仅复用咨询师引擎 (CounselorAgent) 与会后记忆整理能力；
 3. 区分自然输入与角色扮演，角色卡不作为已知事实；
 4. 严格幂等调用、版本乐观锁与单会谈串行生成；
-5. 会后整理严格按步骤执行并支持失败恢复；
+5. 会后整理按依赖执行并支持逐步失败恢复；
 6. 人工数据默认不进入经验池与训练集。
 """
 from __future__ import annotations
@@ -22,6 +22,7 @@ env_path = Path(__file__).resolve().parents[3] / ".env"
 if env_path.exists():
     load_dotenv(env_path)
 
+from ..concurrency import run_pair
 from .db import db_transaction, get_connection
 from .models import (
     CourseResponse,
@@ -898,37 +899,27 @@ class InteractiveRunner:
                 metadata = json.loads(row["metadata_json"])
                 if row["role"] == "counselor" and metadata.get("input_risk"):
                     risks.append(RiskAssessment.model_validate(metadata["input_risk"]))
-            # 步骤 1: E.7 提取 (Extract)
-            step1_out = await run_step(
-                course_id, session_index, "extract",
-                lambda: self.extractor.extract(dialogue_msgs, [plan.therapy], session_index),
-            )
-            extracted: ExtractedClientInfo = (
-                ExtractedClientInfo.model_validate(step1_out)
-                if isinstance(step1_out, dict) else step1_out
-            )
+            ledger = memory_item_ledger(memory)
 
-            # 步骤 2: E.8 档案合并 (Merge)
-            step2_out = await run_step(
-                course_id, session_index, "merge",
-                lambda: self.merger.merge(memory.known_background, extracted, [plan.therapy]),
-            )
-            unlocked: UnlockedClientInfo = (
-                UnlockedClientInfo.model_validate(step2_out)
-                if isinstance(step2_out, dict) else step2_out
-            )
-            memory.known_background = unlocked
+            async def update_background() -> UnlockedClientInfo:
+                extracted = ExtractedClientInfo.model_validate(await run_step(
+                    course_id, session_index, "extract",
+                    lambda: self.extractor.extract(dialogue_msgs, [plan.therapy], session_index),
+                ))
+                return UnlockedClientInfo.model_validate(await run_step(
+                    course_id, session_index, "merge",
+                    lambda: self.merger.merge(memory.known_background, extracted, [plan.therapy]),
+                ))
 
-            # 步骤 3: E.9 临床摘要 (Summary)
-            step3_out = await run_step(
-                course_id, session_index, "summary",
-                lambda: self.summarizer.summarize(session_index, dialogue_msgs, plan, [plan.therapy],
-                    memory_items=memory_item_ledger(memory)),
-            )
-            clinical_summary: ClinicalSummary = (
-                ClinicalSummary.model_validate(step3_out)
-                if isinstance(step3_out, dict) else step3_out
-            )
+            async def summarize() -> ClinicalSummary:
+                return ClinicalSummary.model_validate(await run_step(
+                    course_id, session_index, "summary",
+                    lambda: self.summarizer.summarize(
+                        session_index, dialogue_msgs, plan, [plan.therapy], memory_items=ledger,
+                    ),
+                ))
+
+            memory.known_background, clinical_summary = await run_pair(update_background, summarize)
 
             # 构造鸭子类型的会谈视图供 Consolidator 与 review 使用，不伪造 ClientState
             dummy_session = InteractiveSessionView(

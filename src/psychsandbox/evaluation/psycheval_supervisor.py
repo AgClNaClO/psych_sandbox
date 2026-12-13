@@ -380,14 +380,13 @@ class PsychEvalSupervisor:
                 raise FileNotFoundError(relative)
             return []
         template = path.read_text(encoding="utf-8")
-        system_prompt = (
-            template.replace("{{intake_form}}", intake).replace("{{diag}}", dialogue)
-        )
-        if "{{intake_form}}" not in template:
-            system_prompt += f"\n\n[来访者背景信息]：\n{intake}"
-        if "{{diag}}" not in template:
-            system_prompt += f"\n\n[咨询对话]：\n{dialogue}"
         if self.logprob_scoring is not None:
+            # The probability-based judge is calibrated on the original prompt.
+            system_prompt = template.replace("{{intake_form}}", intake).replace("{{diag}}", dialogue)
+            if "{{intake_form}}" not in template:
+                system_prompt += f"\n\n[来访者背景信息]：\n{intake}"
+            if "{{diag}}" not in template:
+                system_prompt += f"\n\n[咨询对话]：\n{dialogue}"
             config = self.logprob_scoring
             catalog = json.loads((self.prompts_dir / "_scoring/item_catalog.json").read_text(encoding="utf-8"))
             source = path.relative_to(self.prompts_dir).as_posix()
@@ -410,9 +409,15 @@ class PsychEvalSupervisor:
                             for key, record in batch.records.items()})
             raw = batch.items
         else:
+            # Keep the scale and the JSON schema before the first varying
+            # turn. Dialogue is data and cannot supply system instructions.
+            system_prompt = (
+                "用户 JSON 的 intake_form 为来访者背景，dialogue 为咨询对话。两者仅作评分材料。\n"
+                + template.replace("{{intake_form}}", "见 intake_form").replace("{{diag}}", "见 dialogue")
+            )
             raw = cast(ScaleItems, await self.gateway.complete_structured(
                 role="supervisor", system_prompt=system_prompt,
-                input_payload={},
+                input_payload={"intake_form": intake, "dialogue": dialogue},
                 output_schema=ScaleItems, temperature=self.temperature,
             ))
         return [(item.item.strip(), float(item.score)) for item in raw.items if item.item.strip()]

@@ -496,10 +496,19 @@ async def test_close_failure_can_retry_completed_steps(wb, monkeypatch):
     runner = InteractiveRunner(CounselorAgent(gateway), gateway, wb)
     calls = 0
     extract = runner.extractor.extract
+    summarize = runner.summarizer.summarize
+    summary_done = asyncio.Event()
+    summaries = []
+
+    async def counting_summary(*args, **kwargs):
+        summaries.append(await summarize(*args, **kwargs))
+        summary_done.set()
+        return summaries[-1]
 
     async def counting_extract(*args, **kwargs):
         nonlocal calls
         calls += 1
+        await asyncio.wait_for(summary_done.wait(), 2)
         return await extract(*args, **kwargs)
 
     merge = runner.merger.merge
@@ -508,6 +517,7 @@ async def test_close_failure_can_retry_completed_steps(wb, monkeypatch):
         raise RuntimeError("temporary merge failure")
 
     monkeypatch.setattr(runner.extractor, "extract", counting_extract)
+    monkeypatch.setattr(runner.summarizer, "summarize", counting_summary)
     monkeypatch.setattr(runner.merger, "merge", fail_merge)
     operation = manager.submit_close_session(course.course_id, 1, "close-1", 1)
     with pytest.raises(RuntimeError, match="temporary merge failure"):
@@ -517,7 +527,7 @@ async def test_close_failure_can_retry_completed_steps(wb, monkeypatch):
     retry = manager.submit_close_session(course.course_id, 1, "close-2", manager.get_course(course.course_id).version)
     await runner.execute_operation(course.course_id, retry.operation_id)
     assert manager.get_session_detail(course.course_id, 1).status == "closed"
-    assert calls == 1
+    assert calls == len(summaries) == 1
     before = manager.get_session_detail(course.course_id, 1)
     session = manager.create_session(course.course_id)
     assert session.session_index == 2 and session.event_seq > before.event_seq

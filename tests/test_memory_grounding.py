@@ -79,6 +79,9 @@ def test_extraction_keeps_only_client_grounded_leaves_and_marks_hypotheses():
     class ExtractionGateway(DeterministicGateway):
         async def complete_structured(self, **kwargs):
             schema = kwargs["output_schema"]
+            assert "叫我小周" not in kwargs["system_prompt"]
+            assert "current_session_dialogue" not in kwargs["input_payload"]
+            assert kwargs["input_payload"]["dialogue"][1]["content"] == "叫我小周。我怕自己做不好。"
             return schema.model_validate({"client_info_get": {
                 "static_traits": {"name": "小周", "age": "19"},
                 "theory": {"cbt": {"core_beliefs": ["担心自己无能"], "event": "父亲赌博"}},

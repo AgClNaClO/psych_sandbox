@@ -50,7 +50,6 @@ class MemoryExtractionAgent:
         extraction_payload = {
             "current_session_number": session_number,
             "current_session_theory": theory_select,
-            "current_session_dialogue": _format_dialogue(dialogue),
             "dialogue": [message.model_dump(mode="json") for message in dialogue],
         }
         result = await self.gateway.complete_structured(
@@ -140,7 +139,6 @@ class DialogueSummaryAgent:
                 "stage_title": plan.stage.value,
                 "objective": plan.objectives,
             },
-            "session_dialogue": _format_dialogue(dialogue),
             "dialogue": [message.model_dump(mode="json") for message in dialogue],
             "plan": plan.model_dump(mode="json"),
             "memory_items": memory_items or {},
@@ -170,14 +168,6 @@ class DialogueSummaryAgent:
             if update.item_id not in checklist_ids or "status" in update.model_fields_set
         ]
         return summary
-
-
-def _format_dialogue(dialogue: list[Message]) -> str:
-    lines: list[str] = []
-    for message in dialogue:
-        label = "咨询师" if message.role == "counselor" else "来访者"
-        lines.append(f"{label}：{message.content}")
-    return "\n".join(lines)
 
 
 def _prevent_global_backfill(

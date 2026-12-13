@@ -17,7 +17,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ValidationError
 
-from .domain import ClinicalSummary, ScaleItems
+from .domain import ClinicalSummary, CounselorActorOutput, ScaleItems
+from .prompt_payloads import compact_observation
 from .concurrency import gather_and_drain, model_concurrency
 from .request_control import (
     RequestSlots, RequestTiming, current_request, instrumented_http_client,
@@ -60,6 +61,42 @@ DEFAULT_MAX_ATTEMPTS = 3
 TRANSPORT_RETRY_WAIT = wait_exponential(min=1, max=8)
 # One initial response, one repair, then a fresh generation from original input.
 STRUCTURED_OUTPUT_MAX_ATTEMPTS = 3
+
+
+def _usage_metrics(usage: Any) -> dict[str, int | None]:
+    """Only report provider counters. Missing cache telemetry is not a zero."""
+    def field(obj: Any, name: str) -> Any:
+        return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+    counts = {key: field(usage, key) for key in
+              ("prompt_tokens", "completion_tokens", "total_tokens")}
+    prompt = counts["prompt_tokens"]
+    if type(prompt) is int and prompt >= 0:
+        for cached in (
+            field(field(usage, "prompt_tokens_details"), "cached_tokens"),
+            field(usage, "prompt_cache_hit_tokens"),
+            field(usage, "cached_tokens"),
+        ):
+            if type(cached) is int and 0 <= cached <= prompt:
+                counts.update(cached_tokens=cached, uncached_tokens=prompt - cached)
+                break
+    return counts
+
+
+def _structured_payload(inputs: dict[str, Any], schema: dict) -> dict[str, Any]:
+    # Keep insertion order: fixed contract, task context, changing turn, repair.
+    # The original messages (including audit timestamps) stay in the trajectory.
+    payload = {"output_schema": schema}
+    payload.update((key, value) for key, value in inputs.items() if key != "output_schema")
+    for key in ("dialogue", "recent_messages"):
+        messages = inputs.get(key)
+        if isinstance(messages, list):
+            payload[key] = [
+                {k: v for k, v in msg.items() if k != "created_at"}
+                if isinstance(msg, dict) and "role" in msg and "content" in msg else msg
+                for msg in messages
+            ]
+    return payload
 
 
 @contextmanager
@@ -366,8 +403,7 @@ class OpenAICompatibleGateway(ModelGateway):
             "transport_attempts": transport_attempts, **timing.summary(),
         }
         if usage is not None:
-            record["usage"] = {name: getattr(usage, name, None) for name in
-                               ("prompt_tokens", "completion_tokens", "total_tokens")}
+            record["usage"] = _usage_metrics(usage)
         try:
             directory.mkdir(parents=True, exist_ok=True)
             with (directory / "request_metrics.jsonl").open("a", encoding="utf-8") as handle:
@@ -423,8 +459,7 @@ class OpenAICompatibleGateway(ModelGateway):
             **(_request_meta.get() or {}),
             **({"finish_reason": result.choices[0].finish_reason}
                if hasattr(result.choices[0], "finish_reason") else {}),
-            **({"usage": {name: getattr(usage, name, None) for name in
-                      ("prompt_tokens", "completion_tokens", "total_tokens")}} if usage is not None else {}),
+            **({"usage": _usage_metrics(usage)} if usage is not None else {}),
         })
         return result.choices[0].message.content or ""
 
@@ -537,13 +572,16 @@ class OpenAICompatibleGateway(ModelGateway):
         output_schema: type[BaseModel],
         temperature: float,
     ) -> BaseModel:
-        original_payload = dict(input_payload)
         schema = output_schema.model_json_schema()
-        original_payload["output_schema"] = schema
+        original_payload = _structured_payload(input_payload, schema)
+        if output_schema is CounselorActorOutput and "observation" in original_payload:
+            original_payload["observation"] = compact_observation(
+                original_payload["observation"], original_payload.get("session_stage")
+            )
         # json_object constrains syntax at best, not the application's schema.
         # Put the contract in the system message as well as supplying the schema.
-        system_prompt += (
-            "\n\n【结构化输出格式约束】\n"
+        contract = (
+            "【结构化输出格式约束】\n"
             "只返回一个符合用户消息中 output_schema 的完整 JSON 对象，不输出 Markdown 或解释。\n"
             f"顶层允许字段：{json.dumps(list(schema.get('properties', {})), ensure_ascii=False)}。\n"
             f"顶层必需字段：{json.dumps(schema.get('required', []), ensure_ascii=False)}。\n"
@@ -554,6 +592,11 @@ class OpenAICompatibleGateway(ModelGateway):
             "response_format 是请求元数据，不是输出字段；不要额外添加 type=json_object。\n"
             "输出前检查双引号、逗号和每层大括号/方括号成对闭合，对象结束后不得再输出额外括号或内容。"
         )
+        # Discrete scales share the same output contract across instruments.
+        if output_schema is ScaleItems:
+            system_prompt = f"{contract}\n\n{system_prompt}"
+        else:
+            system_prompt = f"{system_prompt}\n\n{contract}"
         error = ""
         text = ""
         finish_reason = None
@@ -580,7 +623,7 @@ class OpenAICompatibleGateway(ModelGateway):
             text = await self._complete_text(
                 role=role,
                 system_prompt=system_prompt,
-                user_prompt=json.dumps(payload, ensure_ascii=False),
+                user_prompt=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
                 temperature=temperature,
                 output_schema=output_schema,
             )

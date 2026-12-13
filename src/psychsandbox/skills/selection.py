@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import math
 
@@ -10,10 +11,13 @@ from ..model_client import ModelGateway
 
 
 class SkillCandidateFilter:
+    """Run-scoped cache for public skill text. Query and ranking stay local."""
+
     def __init__(self, gateway: ModelGateway, config: SkillSelectionConfig) -> None:
         self.gateway = gateway
         self.config = config
         self._vectors: dict[tuple[str, str], list[float]] = {}
+        self._pending: dict[tuple[str, str], asyncio.Event] = {}
 
     def reset(self) -> None:
         """Skill-only cache is scoped to a run; queries are never cached."""
@@ -28,18 +32,11 @@ class SkillCandidateFilter:
         identity = self.gateway.embedding_identity
         texts = [self._skill_text(skill, stage) for skill in skills]
         keys = [(identity, hashlib.sha256(text.encode("utf-8")).hexdigest()) for text in texts]
-        missing = dict.fromkeys(key for key in keys if key not in self._vectors)
         text_by_key = dict(zip(keys, texts))
-        result = await self.gateway.embed_texts([query] + [text_by_key[key] for key in missing])
-        if len(result) != len(missing) + 1:
-            raise ValueError("Embedding result count does not match the skill query")
-        normalized = [self._normalize(vector) for vector in result]
-        query_vector = normalized[0]
-        new_vectors = dict(zip(missing, normalized[1:]))
-        vectors = [new_vectors.get(key, self._vectors.get(key)) for key in keys]
-        if any(vector is None or len(vector) != len(query_vector) for vector in vectors):
+        query_vector = await self._embed(query, text_by_key)
+        vectors = [self._vectors[key] for key in keys]
+        if any(len(vector) != len(query_vector) for vector in vectors):
             raise ValueError("Embedding dimensions differ within the skill query")
-        self._vectors.update(new_vectors)
         scored = sorted(
             ((sum(a * b for a, b in zip(query_vector, vector)), skill)
              for skill, vector in zip(skills, vectors)),
@@ -53,6 +50,41 @@ class SkillCandidateFilter:
             "similarity_scores": {skill.skill_id: score for score, skill in scored},
             "note": f"已精确展开{len(skills)}项；超过阈值{self.config.vector_threshold}，按向量相似度保留{len(scored)}项。相似度不是适用性判断。",
         })
+
+    async def _embed(self, query: str, texts: dict[tuple[str, str], str]) -> list[float]:
+        # Reserve missing texts before yielding. Each branch sends its own
+        # query immediately, even when every skill is already in flight.
+        query_vector = None
+        while True:
+            missing = [key for key in texts if key not in self._vectors]
+            waiting = {self._pending[key] for key in missing if key in self._pending}
+            owned = [key for key in missing if key not in self._pending]
+            if owned or query_vector is None:
+                ready = asyncio.Event()
+                self._pending.update(dict.fromkeys(owned, ready))
+                try:
+                    batch = [texts[key] for key in owned]
+                    if query_vector is None:
+                        batch.insert(0, query)
+                    result = await self.gateway.embed_texts(batch)
+                    if len(result) != len(batch):
+                        raise ValueError("Embedding result count does not match the skill query")
+                    vectors = [self._normalize(vector) for vector in result]
+                    if query_vector is None:
+                        query_vector = vectors.pop(0)
+                    if any(len(vector) != len(query_vector) for vector in vectors):
+                        raise ValueError("Embedding dimensions differ within the skill query")
+                    self._vectors.update(zip(owned, vectors))
+                finally:
+                    for key in owned:
+                        del self._pending[key]
+                    ready.set()
+            if not waiting:
+                return query_vector
+            # A failed/cancelled owner publishes nothing. A surviving branch
+            # can then claim just the missing texts without resending its query.
+            for event in waiting:
+                await event.wait()
 
     @staticmethod
     def _skill_text(skill: AtomicSkill, stage: str) -> str:

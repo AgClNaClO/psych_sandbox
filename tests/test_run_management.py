@@ -363,6 +363,67 @@ def test_nested_symlink_is_not_followed(managed, tmp_path):
     assert (outside / "important.txt").read_text() == "keep"
 
 
+def test_cache_cli_weights_only_reported_tokens_and_includes_candidates(managed, monkeypatch, capsys):
+    manager, _, target, _ = managed
+    config = SandboxConfig(project_root=manager.artifacts.parent, trace_dir=manager.artifacts)
+    monkeypatch.setattr(cli, "default_config", lambda root: config)
+    monkeypatch.setattr("sys.argv", ["psych-sandbox", "runs", "cache", "--run", TARGET])
+
+    def row(number, prompt, cached, model="A", role="client"):
+        return json.dumps({
+            "kind": "request_metrics", "model": model, "request_id": str(number),
+            "role": role, "output_schema": "Signal",
+            "usage": {"prompt_tokens": prompt, "cached_tokens": cached},
+        })
+
+    first = row(1, 900, 800)
+    (target / "request_metrics.jsonl").write_text("\n".join([
+        first, row(2, 400, None), row(3, 200, 201), row(4, 300, None, "old"),
+        row(5, 100, 0, "embed", "embedding"), "{",
+    ]), encoding="utf-8")
+    (target / "rollouts" / "batch" / "request_metrics.jsonl").write_text(
+        first + "\n" + row(6, 100, 0), encoding="utf-8",
+    )
+    before = tree_bytes(manager.artifacts)
+    assert cli.main() == 0
+    report = json.loads(capsys.readouterr().out)
+    assert tree_bytes(manager.artifacts) == before
+    assert report["invalid_records"] == report["duplicate_records"] == report["excluded_embeddings"] == 1
+    assert set(report["models"]) == {"A", "old"}
+    assert report["models"]["old"]["hit_percent"] is None
+    model = report["models"]["A"]
+    assert (model["requests"], model["covered_requests"]) == (4, 2)
+    assert (model["prompt_tokens"], model["covered_prompt_tokens"]) == (1600, 1000)
+    assert model["hit_percent"] == model["by_schema"]["Signal"]["hit_percent"] == 80
+    assert model["uncached_tokens"] == 200
+    assert report["overall"]["zero_hit_prompt_tokens"] == 100
+    assert report["target"]["status"] == "insufficient_data"
+    assert report["target"]["additional_hits_at_fixed_input"]["75%"] is None
+
+
+@pytest.mark.parametrize("hits,status,need75,need80", [
+    (74, "below_75", 2, 7),
+    (76, "75_to_below_80", 0, 5),
+    (81, "at_least_80", 0, 0),
+])
+def test_cache_goal_uses_total_input_across_models(tmp_path, hits, status, need75, need80):
+    from psychsandbox.runtime.cache_metrics import cache_report
+
+    records = [
+        {"kind": "request_metrics", "model": model, "role": "client",
+         "usage": {"prompt_tokens": prompt, "cached_tokens": cached}}
+        for model, prompt, cached in (("A", 100, hits), ("B", 1, 0))
+    ]
+    (tmp_path / "request_metrics.jsonl").write_text(
+        "\n".join(map(json.dumps, records)), encoding="utf-8",
+    )
+    report = cache_report(tmp_path)
+    assert report["overall"]["hit_percent"] == round(100 * hits / 101, 4)
+    assert report["target"] == {
+        "status": status, "additional_hits_at_fixed_input": {"75%": need75, "80%": need80},
+    }
+
+
 def test_cli_requires_explicit_confirmation_and_lists_missing_directories(managed, monkeypatch, capsys):
     manager, _, target, _ = managed
     config = SandboxConfig(project_root=manager.artifacts.parent, database_path=manager.database, trace_dir=manager.artifacts)

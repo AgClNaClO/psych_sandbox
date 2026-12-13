@@ -25,9 +25,11 @@ def test_parallel_scoring_matches_serial_formulas_order_and_audits(root, monkeyp
             self.peak = max(self.peak, self.active)
             try:
                 await asyncio.sleep(0)
-                assert kwargs["input_payload"] == {}
-                assert kwargs["system_prompt"].count("UNIQUE_INTAKE_MARKER") == 1
-                assert kwargs["system_prompt"].count("UNIQUE_DIALOGUE_MARKER") == 1
+                assert kwargs["input_payload"] == {
+                    "intake_form": "UNIQUE_INTAKE_MARKER", "dialogue": "UNIQUE_DIALOGUE_MARKER",
+                }
+                assert "UNIQUE_INTAKE_MARKER" not in kwargs["system_prompt"]
+                assert "UNIQUE_DIALOGUE_MARKER" not in kwargs["system_prompt"]
                 return await super().complete_structured(**kwargs)
             finally:
                 self.active -= 1

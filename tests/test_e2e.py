@@ -53,6 +53,51 @@ def test_first_session_is_counselor_first_and_initial_memory_is_empty(sandbox):
     assert result.sessions[0].messages[0].role == "counselor"
 
 
+@pytest.mark.parametrize("parallel", [True, False])
+def test_memory_branches_and_committed_work_overlap_only_when_enabled(sandbox, monkeypatch, parallel):
+    monkeypatch.setenv("MODEL_CONCURRENCY_ENABLED", "1" if parallel else "0")
+    monkeypatch.setenv("MODEL_MAX_CONCURRENCY", "3")
+    extract = sandbox.memory_extractor.extract
+    summarize = sandbox.summarizer.summarize
+    events = []
+    summary_started = asyncio.Event()
+    holistic_started = asyncio.Event()
+
+    async def extraction(*args, **kwargs):
+        events.append("extract")
+        if parallel:
+            await asyncio.wait_for(summary_started.wait(), 2)
+        events.append("extracted")
+        return await extract(*args, **kwargs)
+
+    async def summary(*args, **kwargs):
+        events.append("summary")
+        summary_started.set()
+        return await summarize(*args, **kwargs)
+
+    async def committed(run_id, session, phase):
+        phase()
+        if parallel:
+            session.messages.clear()  # Background work receives its own snapshot.
+            await asyncio.wait_for(holistic_started.wait(), 2)
+        events.append("captured")
+
+    def progress(event):
+        events.append(event.phase)
+        if event.phase == "holistic":
+            holistic_started.set()
+
+    monkeypatch.setattr(sandbox.memory_extractor, "extract", extraction)
+    monkeypatch.setattr(sandbox.summarizer, "summarize", summary)
+    result = asyncio.run(sandbox.run_case(
+        "psycheval-cbt-001", session_count=1, after_session=committed, status_progress=progress,
+    ))
+    assert result.sessions[0].messages
+    assert (events.index("summary") < events.index("extracted")) == parallel
+    assert (events.index("holistic") < events.index("captured")) == parallel
+    assert events.index("captured") < events.index("finished")
+
+
 def test_e7_e8_e9_feed_counselor_review_before_next_session(root, tmp_path, repository):
     class MemoryClosureGateway(DeterministicGateway):
         def __init__(self):
@@ -170,6 +215,7 @@ def test_counselor_reads_full_session_dialogue_and_e9_archives_it(root, tmp_path
     for session, summary_payload in zip(result.sessions, gateway.summary_payloads, strict=True):
         messages = [message.model_dump(mode="json") for message in session.messages]
         assert summary_payload["dialogue"] == messages
+        assert "session_dialogue" not in summary_payload
         assert not obsolete & summary_payload.keys()
         for schema in (CounselorPlanning, CounselorActorOutput):
             calls = [payload for kind, payload in gateway.counselor_payloads

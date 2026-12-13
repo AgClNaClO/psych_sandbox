@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import random
 import time
@@ -16,6 +17,7 @@ from ..artifacts import (
     create_artifact_dir, find_run_dir, local_temp_dir,
     single_simulation, write_json,
 )
+from ..concurrency import model_concurrency, run_pair
 from ..datasets import CaseRepository
 from ..evaluation import (
     LongitudinalEvaluator,
@@ -40,6 +42,7 @@ from ..domain import (
     UnlockedClientInfo,
 )
 from ..model_client import ModelGateway, create_gateway
+from ..prompts import PROMPT_TREE_VERSION
 from ..skills import SkillCatalog, SkillRegistry
 from ..therapies import normalize_therapy_id
 from .disclosure import DisclosureGate, create_activation_matcher
@@ -220,16 +223,24 @@ class CounselingSandbox:
                 memory.known_background = UnlockedClientInfo(
                     client_id=case.profile.client_id
                 )
-                for previous in previous_sessions:
-                    extracted = await self.memory_extractor.extract(
-                        previous.messages,
-                        _therapy_codes(case.therapy),
-                        previous.session_index,
+                codes = _therapy_codes(case.therapy)
+
+                async def extract_previous(previous):
+                    return await self.memory_extractor.extract(
+                        previous.messages, codes, previous.session_index,
                     )
+
+                # Only merges depend on the preceding profile. Prefetch the
+                # next transcript while merging, keeping one result in flight.
+                if previous_sessions:
+                    extracted = await extract_previous(previous_sessions[0])
+                    for previous in previous_sessions[1:]:
+                        memory.known_background, extracted = await run_pair(
+                            lambda: self.client_merger.merge(memory.known_background, extracted, codes),
+                            lambda: extract_previous(previous),
+                        )
                     memory.known_background = await self.client_merger.merge(
-                        memory.known_background,
-                        extracted,
-                        _therapy_codes(case.therapy),
+                        memory.known_background, extracted, codes,
                     )
                 spoken = normalize_disclosure_text(" ".join(
                     message.content
@@ -304,9 +315,30 @@ class CounselingSandbox:
                 status_progress(RunProgress(phase, index, session_count, len(sessions),
                                             time.monotonic() - run_started_at))
 
+        pending: set[asyncio.Task[None]] = set()
+        limit = model_concurrency()
+
         async def process_committed_session(session: SessionRecord) -> None:
-            if after_session:
-                await after_session(run_id, session, lambda: report_phase("skill_evolution", session.session_index))
+            if not after_session:
+                return
+            def phase() -> None:
+                report_phase("skill_evolution", session.session_index)
+            if limit == 1:
+                await after_session(run_id, session, phase)
+                return
+            # Suggestions read only committed snapshots and never feed planning.
+            # Bound the backlog when replaying a long interrupted run.
+            if len(pending) >= limit:
+                await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in tuple(pending):
+                if task.done():
+                    task.result()
+                    pending.remove(task)
+            task = asyncio.create_task(after_session(run_id, session.model_copy(deep=True), phase))
+            pending.add(task)
+            await asyncio.sleep(0)  # Publish the phase before the next planning event.
+            if task.done():
+                task.result()
 
         report_phase("preparing", len(sessions))
         with local_temp_dir(self.run_dir / "tmp"):
@@ -404,6 +436,7 @@ class CounselingSandbox:
                             },
                             "temperature_counselor": self.config.temperature_counselor,
                             "counselor_pipeline": "evidence_vector_retry_v3",
+                            "prompt_tree_version": PROMPT_TREE_VERSION,
                             "skill_selection": self.config.skill_selection.model_dump(),
                             "memory_view": self.config.memory_view.model_dump(),
                             "rft": self.config.rft.model_dump(),
@@ -474,9 +507,15 @@ class CounselingSandbox:
                     report_phase("holistic", len(sessions))
                     try:
                         holistic_report = await self.holistic_supervisor.evaluate(result, case)
-                        self.store.save_holistic_report(run_id, holistic_report)
                     except Exception as exc:
                         notify(f"整体督导评估失败：{type(exc).__name__}:{exc}")
+                if pending:
+                    await asyncio.gather(*pending)
+                if holistic_report is not None:
+                    try:
+                        self.store.save_holistic_report(run_id, holistic_report)
+                    except Exception as exc:
+                        notify(f"整体督导报告保存失败：{type(exc).__name__}:{exc}")
                 result.holistic_report = holistic_report
                 self.store.finish_run(run_id, status=status)
                 (self.run_dir / "result.json").write_text(
@@ -488,6 +527,10 @@ class CounselingSandbox:
                 notify(f"运行 {run_id} 已结束；状态={status}")
                 return result
             except BaseException as exc:
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
                 failed_status = (
                     "safety_hold" if isinstance(exc, RolloutSelectionError)
                     and exc.selection.status == "safety_hold" else "failed"
@@ -682,7 +725,7 @@ class CounselingSandbox:
             # Workers do not construct Sandboxes or write formal sessions.
             counselor = CounselorAgent(
                 self.gateway, self.skill_catalog, self.config.rft.counselor_temperature,
-                skill_selection=self.config.skill_selection,
+                candidate_filter=self.counselor.candidate_filter,
                 memory_view=self.config.memory_view,
                 control_temperature=self.config.temperature_control,
             )
@@ -779,22 +822,20 @@ class CounselingSandbox:
         to the next session.
         """
         therapy_codes = _therapy_codes(case.therapy)
-        extracted = await self.memory_extractor.extract(
-            session.messages,
-            therapy_codes,
-            session.session_index,
-        )
-        memory.known_background = await self.client_merger.merge(
-            memory.known_background,
-            extracted,
-            therapy_codes,
-        )
-        session.clinical_summary = await self.summarizer.summarize(
-            session.session_index,
-            session.messages,
-            plan,
-            therapy_codes,
-            memory_items=self._memory_items(memory),
+        ledger = self._memory_items(memory)
+
+        async def update_background():
+            extracted = await self.memory_extractor.extract(
+                session.messages, therapy_codes, session.session_index,
+            )
+            return await self.client_merger.merge(memory.known_background, extracted, therapy_codes)
+
+        # E.9 reads only the pre-session ledger, not the new E.8 profile.
+        memory.known_background, session.clinical_summary = await run_pair(
+            update_background,
+            lambda: self.summarizer.summarize(
+                session.session_index, session.messages, plan, therapy_codes, memory_items=ledger,
+            ),
         )
 
     @staticmethod

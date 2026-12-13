@@ -61,6 +61,32 @@ def metrics(directory):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("fields", "cached"), [
+    ({"prompt_tokens_details": {"cached_tokens": 8}, "prompt_cache_hit_tokens": 8}, 8),
+    ({"prompt_cache_hit_tokens": 5}, 5),
+    ({"cached_tokens": 0}, 0),
+    ({"prompt_tokens_details": {"cached_tokens": 12}}, None),
+    ({}, None),
+])
+async def test_provider_cache_metrics_do_not_guess_or_double_count(tmp_path, fields, cached):
+    async def handler(request):
+        response = completion()
+        response["usage"].update(fields)
+        return http.Response(200, json=response)
+
+    gateway = gateway_for(tmp_path, handler)
+    try:
+        await call(gateway)
+    finally:
+        await gateway.client.close()
+    usage = metrics(tmp_path)[0]["usage"]
+    expected = completion()["usage"]
+    if cached is not None:
+        expected.update(cached_tokens=cached, uncached_tokens=11 - cached)
+    assert usage == expected
+
+
+@pytest.mark.asyncio
 async def test_scoring_backlog_admits_the_next_dialogue_without_stealing_a_slot(tmp_path):
     dialogue = RequestSlots(1)
     scoring = RequestSlots(1, scoring=True)

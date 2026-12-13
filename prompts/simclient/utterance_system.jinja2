@@ -47,5 +47,4 @@
 - disclosed_fact_ids 只填写本轮 utterance 实际表达过、能从台词文字中核对证据的 available_memories 事实ID；模糊暗示、仅被检索、想到或用于理解反应但没有说出的事实不得填写。known_memories 是旧信息，不要重复登记为本轮新披露。
 - 严格按照 ClientUtterance 的 JSON 结构输出，不添加解释或 Markdown。
 
-【咨询师刚刚的话】
-{% if counselor_message %}{{ counselor_message }}{% else %}(暂无){% endif %}
+以输入 counselor_message 为咨询师刚刚的话，结合 recent_messages 回应。

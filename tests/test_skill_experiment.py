@@ -91,6 +91,15 @@ def test_evolution_snapshots_do_not_modify_base_or_formal_registry(experiment_en
     gateway = EvolutionGateway(doc['source'], action)
     candidate = asyncio.run(extract_candidate(doc, 0, gateway, lambda _: None))
     assert candidate['action'] == action
+    comparison = gateway.payloads[-1]
+    assert list(comparison).index("similar") < list(comparison).index("draft")
+    for reference in comparison["similar"]:
+        item = reference["skill"]
+        original_skill = original_registry[item["skill_id"]]
+        assert item["stages"] == original_skill["stages"]
+        assert item["contraindications"] == original_skill["contraindications"]
+        assert item["triggers"] == original_skill["triggers"]
+        assert "version" not in item and "status" not in item
     with store.document(doc['id']) as current:
         current['candidates'].append(candidate)
     if action == 'skip':
@@ -160,19 +169,25 @@ def test_fixed_context_uses_identical_input_and_normal_skill_selection(experimen
     class CaptureGateway(DeterministicGateway):
         def __init__(self):
             self.contexts = []
+            self.started = asyncio.Event()
 
         async def complete_structured(self, **kwargs):
             if kwargs['output_schema'].__name__ == 'CounselorPlanning':
                 self.contexts.append(copy.deepcopy(kwargs['input_payload']))
+                if len(self.contexts) == 2:
+                    self.started.set()
+                await asyncio.wait_for(self.started.wait(), 2)
             return await super().complete_structured(**kwargs)
 
     gateway = CaptureGateway()
+    before = copy.deepcopy(doc['source'])
     count = next(i + 1 for i, m in enumerate(doc['source']['messages']) if m['role'] == 'client')
     replay = asyncio.run(fixed_context(doc, JobRequest(kind='replay', version=0, message_count=count), gateway, config, lambda _: None))
     assert replay['type'] == 'fixed_context'
     assert replay['outputs']['baseline']['response']
     assert replay['outputs']['experimental']['observation'] is not None
     assert gateway.contexts[0] == gateway.contexts[1]
+    assert doc['source'] == before
     with pytest.raises(ValueError, match='截止到来访者'):
         asyncio.run(fixed_context(doc, JobRequest(kind='replay', version=0, message_count=1), gateway, config, lambda _: None))
 
@@ -195,6 +210,48 @@ def test_independent_simulation_has_separate_databases_and_no_production_writes(
     assert outputs['outputs']['baseline']['run_id'] != outputs['outputs']['experimental']['run_id']
     assert len(sandbox.store.load_sessions(result.run_id)) == 1
     assert sandbox.store.connection.execute('SELECT COUNT(*) FROM experiment_runs').fetchone()[0] == 1
+
+
+def test_simulation_job_starts_two_isolated_workers(experiment_env, root, repository, monkeypatch):
+    _, _, _, store, doc, _ = experiment_env
+    job = store.enqueue(doc["id"], JobRequest(kind="simulation", version=0, max_turns=1))
+    spawn = asyncio.create_subprocess_exec
+    ready = asyncio.Event()
+    launched = []
+    # Install the test gateway in each fresh interpreter before entering its CLI.
+    bootstrap = """
+import sys
+from pathlib import Path
+from psychsandbox import config, model_client
+from psychsandbox.datasets import CaseRepository
+from psychsandbox.domain import SandboxConfig
+from psychsandbox.workbench.skill_experiment_worker import main
+from tests.deterministic_gateway import DeterministicGateway
+corpus = Path(sys.argv.pop(1))
+CaseRepository.from_project = staticmethod(lambda root: CaseRepository(corpus, raw_data_dir=root))
+model_client.create_gateway = lambda **kwargs: DeterministicGateway()
+config.default_config = lambda root: SandboxConfig(
+    project_root=root, rft={"enabled": False}, logprob_scoring={"enabled": False})
+main()
+"""
+
+    async def isolated(executable, flag, mode, module, *args, **kwargs):
+        assert mode == "-m" and module.endswith(".skill_experiment_worker")
+        launched.append(args[args.index("--arm") + 1])
+        if len(launched) == 2:
+            ready.set()
+        await asyncio.wait_for(ready.wait(), 2)
+        return await spawn(executable, flag, "-c", bootstrap, str(repository.processed_dir), *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", isolated)
+    monkeypatch.setattr("psychsandbox.model_client.create_gateway", lambda **kwargs: pytest.fail("parent gateway"))
+    asyncio.run(execute_job(store, doc["id"], job["id"], root))
+    saved = store.read(doc["id"])["jobs"][-1]
+    assert saved["status"] == "completed"
+    assert sorted(launched) == ["baseline", "experimental"]
+    outputs = saved["result"]["outputs"]
+    assert list(outputs) == ["baseline", "experimental"]
+    assert outputs["baseline"]["run_id"] != outputs["experimental"]["run_id"]
 
 
 def test_api_disabled_by_default_and_namespace_isolated(experiment_env, tmp_path, root, monkeypatch):

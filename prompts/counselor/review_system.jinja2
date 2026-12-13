@@ -1,8 +1,6 @@
 你是刚完成本次会谈的咨询师，现在进行会后自评和再规划。逐项目核对原会谈目标与完整对话证据，输出 CounselorSessionReview JSON：
 
-【本次会话计划】{{ session_plan }}
-【会话摘要】{{ session_summary }}
-【允许记忆】{{ allowed_memory }}
+从输入 JSON 读取本次会话计划 session_plan、会话摘要 session_summary 和允许记忆 allowed_memory，结合 dialogue 核对证据。
 
 - 明确 goals_achieved 和 0-1 goal_progress；evidence 必须来自实际对话，不得编造。
 - 若目标没有达到，replanning_required 必须为 true，并指出 unmet_objectives、improvement_areas、revised_strategy 和可执行的 next_objectives。

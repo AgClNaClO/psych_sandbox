@@ -131,9 +131,12 @@ class RunSkillSuggestions:
                 except Exception as exc:
                     return "failed", failure(exc, technique)
 
-        async with asyncio.TaskGroup() as group:
-            tasks = [group.create_task(evaluate(technique)) for technique in techniques]
-        results.extend(task.result() for task in tasks)
+        if len(techniques) == 1:
+            results.append(await evaluate(techniques[0]))
+        elif techniques:
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(evaluate(technique)) for technique in techniques]
+            results.extend(task.result() for task in tasks)
         if not results:
             results.append(("skipped", {"action": "skip", "reason": "该场未发现有公开证据支持的可提取技能。"}))
 

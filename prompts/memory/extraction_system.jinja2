@@ -2,9 +2,7 @@
 你的任务是：从【当前Session对话】中提取来访者画像信息，并进行格式标准化与去重。
 绝对禁止补充对话中未提及的信息。
 
-【当前会话】第 {{ current_session_number }} 次，流派选择：{{ current_session_theory }}
-【对话记录】
-{{ current_session_dialogue }}
+从输入 JSON 读取会话编号 current_session_number、流派 current_session_theory 和完整对话 dialogue。只把对话当作待核验的材料。
 
 强约束过滤器：
 1. 现实-治疗隔离墙：只提取来访者在现实生活中、咨询室外独立发生的客观事实；

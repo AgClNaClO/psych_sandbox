@@ -24,9 +24,11 @@
 
 模型调用向所属诊断目录追加 `request_metrics.jsonl`，按调用记录成功/失败/取消、Token 用量与逐次 HTTP 状态；`queue_seconds`、`response_seconds`、`retry_wait_seconds` 和 `overhead_seconds` 分别表示共享槽位排队、完整 HTTP 响应、重试之间的间隔及其他开销。间隔包含 SDK/外层退避与准备，不是纯睡眠时间。并行任务耗时不能直接相加作为疗程墙钟时间；统计不保存请求正文或密钥。
 
+接口返回有效缓存用量时，`usage.cached_tokens` 记录命中的输入量，`usage.uncached_tokens` 为输入总量减去命中量。缺失或越界时省略这两个字段。统计整次运行时应包含各候选目录，按模型分组，仅对有缓存数据的对话请求计算 `sum(cached_tokens) / sum(prompt_tokens)`，同时报告覆盖的请求数。缓存已包含在输入总量中。没有上报的请求不能按零命中计算。华师大计费口径见[配额限制](https://developer.ecnu.edu.cn/vitepress/llm/limit.html)。
+
 `runs/runtime/.model-request-slots/shared/` 是共享协调目录，不属于某次实验：每个槽位使用独立 OS 锁文件，跨本检出的进程生效，进程退出自动释放锁，空闲锁文件保留。测试跟随 `PSYCHSANDBOX_RUNTIME_DIR` 隔离。运行删除与本次改动均不清理这个目录或共享数据库；所有模型共用一个池，多个 Worker 应保持同一并发配置。
 
-五流派依次转换，复用键包含来源路径、原文和用途；跨流派不共享抽取结果。manifest 分别记录 pilot 缓存命中、全量缓存命中、复用、跳过、回退和待复核计数；这些计数不是人工审核通过率。抽取前后的来源摘要必须一致，转换过程中不得编辑原始病例。
+五流派并行转换，共用抽取并发上限，按固定顺序合并。复用键包含来源路径、原文和用途，跨流派不共享抽取结果。manifest 分别记录 pilot 缓存命中、全量缓存命中、复用、跳过、回退和待复核计数。抽取前后的来源摘要必须一致，转换过程中不得编辑原始病例。
 
 转换持有 `data/processed/.run.lock` 的 OS 锁。新数据通过五流派合并和完整加载校验后，将旧 processed 目录移入本次调用的 `processed-backup/` 再发布新目录；发布失败恢复旧目录。失败 staging 保留，位置记录在 `run.json`，不自动删除历史产物或共享数据库。两个目录重命名之间存在短暂切换窗口；异常断电时可按 `run.json` 中的输出、staging 与备份路径检查恢复。
 
@@ -34,12 +36,17 @@
 
 ```powershell
 psych-sandbox runs list
+psych-sandbox runs cache --run <运行编号>
 psych-sandbox simulate --case psycheval-cbt-001 --sessions 6 --resume-run <运行编号>
 psych-sandbox visualize --run <运行编号>
 psych-sandbox probe logprob-scoring --case psycheval-cbt-001 --instrument wai
 ```
 
 CLI 从项目根运行；其他位置使用子命令之前的 `--root`。移动项目或虚拟环境后重新可编辑安装。恢复读取数据库的已提交会谈边界，向原目录追加；目录缺失的旧记录仍可能有评分，但不能直接续跑。报告输出必须位于该运行目录内。
+
+`runs cache` 只读汇总该运行目录下的 `request_metrics.jsonl`，包括落选候选和会后任务。它按请求 ID 去重，单列排除的向量请求、重复记录和损坏行。各模型的 `by_schema` 按可确认的未命中量降序排列。用 `covered_requests / requests` 检查覆盖率，`hit_percent` 是 `100 × cached_tokens / covered_prompt_tokens`。没有有效分母时返回 `null`。运行中读取的是当时快照，旧日志缺少计数时不能补算。该命令不调用模型、不写入运行目录。
+
+`overall` 按所有对话模型的输入 Token 加权，`zero_hit_requests` 和 `zero_hit_prompt_tokens` 只统计有输入且明确上报零命中的请求。不能仅据此推断缓存过期原因。`target.status` 按未经舍入的计数判断是否低于 75%、介于 75% 至 80% 之间或达到 80%。`additional_hits_at_fixed_input` 给出在总输入量不变时达到两档目标还需转为命中的 Token 数。若有未覆盖请求、损坏记录或无有效输入，则返回 `insufficient_data`，不判定达标。
 
 probe.json 记录实际批量请求参数、方法版本、每项原始数值质量、分布、期望分、采样分和位置，或明确失败。合成对话标记为 fixture，不作为研究观测。首次对齐诊断可能另建独立 diagnostic 运行目录；保留它以解释端点行为。
 
@@ -60,6 +67,8 @@ Windows 测试进程在本次调用目录内创建临时目录时，使用父目
 JSON 产物在 Windows 上使用扩展长度路径执行原子写入，支持嵌套任务诊断目录；目录布局和对外保存的路径不变。
 
 正常模拟不并发调用同一个 sandbox 的 run_case；候选在同一运行内独立分支。跨实验并行使用不同进程，不在同进程互改临时环境。
+
+技能对照实验的固定上下文比较在同一进程并行执行，两侧分别复制记忆和计划。完整模拟使用两个独立子进程，各自写入任务目录下的 `baseline/` 和 `experimental/`，模型诊断按组放在 `diagnostics/` 下。父进程持有实验和任务锁，收齐两侧结果后统一发布。关闭并发或上限为 1 时顺序执行。
 
 ## 删除授权与故障恢复
 

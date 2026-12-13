@@ -445,37 +445,38 @@ class SessionRolloutRunner:
 
             resampled = 0
 
-            async def resample_failed(statuses: set[str]) -> bool:
-                """Replace the first failed candidate, honoring the shared budget."""
+            async def resample_failed(status: str, needed: int) -> bool:
+                """Reserve a bounded wave in index order before any draw starts."""
                 nonlocal resampled
-                if resampled >= self.config.resample_limit:
-                    return False
+                count = min(needed, self.config.resample_limit - resampled, self.config.effective_concurrency)
                 failed = [
                     c for c in candidates
-                    if c.summary.status in statuses and not c.replaced
-                ]
+                    if c.summary.status == status and not c.replaced
+                ][:count]
                 if not failed:
                     return False
-                failed[0].replaced = True
-                replacement = make_candidate(len(candidates) + 1)
-                save_candidate(replacement)
+                replacements = []
+                for original in failed:
+                    original.replaced = True
+                    replacement = make_candidate(len(candidates) + 1)
+                    replacements.append(replacement)
+                    save_candidate(replacement)
+                    notify(
+                        f"Session {plan.session_index} 补采候选 {replacement.summary.index}"
+                        f"（替换 {status} 候选 {original.summary.index}）"
+                    )
+                resampled += len(replacements)
                 save_batch()
-                notify(
-                    f"Session {plan.session_index} 补采候选 {replacement.summary.index}"
-                    f"（替换 {failed[0].summary.status} 候选 {failed[0].summary.index}）"
-                )
-                await sample_and_judge(replacement)
+                await gather_and_drain(sample_and_judge(c) for c in replacements)
+                hold_if_crisis()
                 canonicalize_duplicates()
-                resampled += 1
                 return True
 
             # Resample generation-failed candidates first (e.g. transient API
             # errors) so a single network blip does not sink the whole batch.
             while resampled < self.config.resample_limit:
-                if not await resample_failed({"generation_failed"}):
+                if not await resample_failed("generation_failed", self.config.resample_limit):
                     break
-            if resampled:
-                hold_if_crisis()
 
             # Scoring can also fail transiently (e.g. a judge API 500). If we
             # still lack enough eligible candidates, resample those too.
@@ -483,9 +484,8 @@ class SessionRolloutRunner:
                 eligible = [c for c in candidates if c.summary.status == "eligible"]
                 if len(eligible) >= self.config.min_eligible:
                     break
-                if not await resample_failed({"scoring_failed"}):
+                if not await resample_failed("scoring_failed", self.config.min_eligible - len(eligible)):
                     break
-                hold_if_crisis()
 
             eligible = [c for c in candidates if c.summary.status == "eligible"]
             if len(eligible) < self.config.min_eligible:

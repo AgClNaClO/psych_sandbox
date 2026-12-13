@@ -1031,6 +1031,7 @@ async def convert_psycheval_extractive(
     cache_dir: Path | None = None,
     temperature: float = 0.0,
     concurrency: int | None = None,
+    extraction_slots: asyncio.Semaphore | None = None,
     progress_callback: Callable[[ConversionProgress], None] | None = None,
 ) -> dict[str, Any]:
     """Atomize growth, language features and core demands before conversion."""
@@ -1040,6 +1041,7 @@ async def convert_psycheval_extractive(
     if concurrency is not None and (type(concurrency) is not int or not 1 <= concurrency <= 32):
         raise ValueError("conversion concurrency must be an integer from 1 to 32")
     concurrency = model_concurrency(concurrency)
+    slots = extraction_slots or asyncio.Semaphore(concurrency)
     if therapy not in _RAW_THERAPY_MAP:
         raise ValueError(f"Unsupported therapy {therapy!r}")
 
@@ -1115,9 +1117,10 @@ async def convert_psycheval_extractive(
         async def worker():
             for key in inputs:
                 source_path, text, purpose = key
-                resolved[key] = await atomizer.atomize(
-                    source_path=source_path, source_text=text, purpose=purpose,
-                )
+                async with slots:
+                    resolved[key] = await atomizer.atomize(
+                        source_path=source_path, source_text=text, purpose=purpose,
+                    )
                 finish(key, reused=False)
 
         workers = [asyncio.create_task(worker()) for _ in range(min(concurrency, len(pending)))]
