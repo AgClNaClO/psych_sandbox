@@ -120,8 +120,8 @@ class ClientSimulator:
             recent_messages=turn.recent_messages,
             disclosure=disclosure,
             signal=signal,
+            # 故意保持为空集合：由 known_memories 负责子句级授权，防止部分披露条目的未说子句绕过泄漏防护
             already_disclosed_ids=set(),
-            disclosed_levels=None,
             known_memories=turn.unlocked_facts,
             turn_index=turn.turn_index,
         )

@@ -6,7 +6,7 @@ from typing import Any
 import yaml
 
 from .datasets import CaseRepository
-from .domain import CounselingCase, SandboxConfig, SessionPlan, SessionStage
+from .domain import CounselingCase, SandboxConfig
 from .skills import SkillRegistry
 
 
@@ -22,26 +22,12 @@ def load_case(case_id: str, root: Path = PROJECT_ROOT) -> CounselingCase:
     return CaseRepository.from_project(root).get(case_id)
 
 
-def load_profile(case_id: str, root: Path = PROJECT_ROOT):
-    """Compatibility helper returning the normalized profile."""
-    return load_case(case_id, root).profile
-
-
 def load_skill_registry(root: Path = PROJECT_ROOT) -> SkillRegistry:
     return SkillRegistry.from_project(root)
 
 
-def load_skills(root: Path = PROJECT_ROOT):
-    """Compatibility helper returning approved normalized atomic skills."""
-    return load_skill_registry(root).approved_atomic()
-
-
 def load_runtime(root: Path = PROJECT_ROOT) -> dict[str, Any]:
     return load_yaml(root / "configs" / "runtime.yaml")
-
-
-def load_models(root: Path = PROJECT_ROOT) -> dict[str, Any]:
-    return load_yaml(root / "configs" / "models.yaml")
 
 
 def _project_path(root: Path, value: str | Path | None) -> Path | None:
@@ -89,14 +75,4 @@ def default_config(root: Path = PROJECT_ROOT) -> SandboxConfig:
         rft=raw.get("rft", {}),
         logprob_scoring=raw.get("logprob_scoring", {}),
         memory_view=raw.get("memory_view", {}),
-    )
-
-
-def default_session_plan() -> SessionPlan:
-    return SessionPlan(
-        session_index=1,
-        therapy="cbt",
-        stage=SessionStage.CONCEPTUALIZATION,
-        objectives=["建立合作关系", "澄清当前困扰", "共同确认初步目标"],
-        forbidden_actions=["医学诊断", "使用未披露档案", "过早挑战核心信念"],
     )

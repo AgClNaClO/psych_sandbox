@@ -18,12 +18,11 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .db import db_transaction, get_connection
+from .db import db_transaction, get_connection, open_readonly_sqlite
 from .projections import run_summaries
 from .models import (
     ExportAuditResponse,
     ExperimentComparisonRow,
-    MetricStats,
 )
 from ..domain import utc_now
 from ..domain import SessionMemory, MemoryViewConfig
@@ -75,9 +74,64 @@ class DataExporter:
         self.wb_db_path = workbench_db_path
 
     def _get_sim_conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.sim_store.path), check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        return conn
+        return open_readonly_sqlite(self.sim_store.path)
+
+    def _finalize_export(
+        self,
+        *,
+        export_type: str,
+        output_path: Path,
+        rows: list[dict[str, Any]],
+        criteria: dict[str, Any],
+        split_counts: dict[str, int],
+        created_by: str,
+    ) -> ExportAuditResponse:
+        file_hash = hashlib.sha256()
+        with output_path.open("w", encoding="utf-8") as f:
+            for item in rows:
+                line = json.dumps(item, ensure_ascii=False) + "\n"
+                f.write(line)
+                file_hash.update(line.encode("utf-8"))
+
+        sha256 = file_hash.hexdigest()
+        audit_id = f"exp-{uuid.uuid4().hex[:12]}"
+        now = utc_now()
+        resolved_path = str(output_path.resolve())
+
+        if self.wb_db_path:
+            conn = get_connection(self.wb_db_path)
+            try:
+                with db_transaction(conn) as t_cur:
+                    t_cur.execute(
+                        """INSERT INTO export_audits
+                        (export_id, export_type, criteria_json, output_path, row_count, split_info_json, sha256, created_by, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            audit_id,
+                            export_type,
+                            json.dumps(criteria),
+                            resolved_path,
+                            len(rows),
+                            json.dumps(split_counts),
+                            sha256,
+                            created_by,
+                            now,
+                        ),
+                    )
+            finally:
+                conn.close()
+
+        return ExportAuditResponse(
+            export_id=audit_id,
+            export_type=export_type,
+            criteria=criteria,
+            output_path=resolved_path,
+            row_count=len(rows),
+            split_info=split_counts,
+            sha256=sha256,
+            created_by=created_by,
+            created_at=now,
+        )
 
     def export_sft(
         self,
@@ -181,7 +235,7 @@ class DataExporter:
                         """SELECT role, source, content
                            FROM course_messages
                            WHERE course_id = ? AND session_index = ?
-                           ORDER BY created_at ASC""",
+                           ORDER BY created_at ASC, rowid ASC""",
                         (cid, s_idx),
                     )
                     msgs = c_cur.fetchall()
@@ -212,52 +266,13 @@ class DataExporter:
             finally:
                 conn.close()
 
-        file_hash = hashlib.sha256()
-        with output_path.open("w", encoding="utf-8") as f:
-            for item in sft_rows:
-                line = json.dumps(item, ensure_ascii=False) + "\n"
-                f.write(line)
-                file_hash.update(line.encode("utf-8"))
-
-        sim_conn.close()
-
-        sha256 = file_hash.hexdigest()
-        audit_id = f"exp-{uuid.uuid4().hex[:12]}"
-        now = utc_now()
-
-        # 写入导出审计
-        if self.wb_db_path:
-            conn = get_connection(self.wb_db_path)
-            try:
-                with db_transaction(conn) as t_cur:
-                    t_cur.execute(
-                        """INSERT INTO export_audits
-                        (export_id, export_type, criteria_json, output_path, row_count, split_info_json, sha256, created_by, created_at)
-                        VALUES (?, 'sft', ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            audit_id,
-                            json.dumps({"run_ids": run_ids, "include_interactive": include_interactive}),
-                            str(output_path.resolve()),
-                            len(sft_rows),
-                            json.dumps(split_counts),
-                            sha256,
-                            created_by,
-                            now,
-                        ),
-                    )
-            finally:
-                conn.close()
-
-        return ExportAuditResponse(
-            export_id=audit_id,
+        return self._finalize_export(
             export_type="sft",
+            output_path=output_path,
+            rows=sft_rows,
             criteria={"run_ids": run_ids, "include_interactive": include_interactive},
-            output_path=str(output_path),
-            row_count=len(sft_rows),
-            split_info=split_counts,
-            sha256=sha256,
+            split_counts=split_counts,
             created_by=created_by,
-            created_at=now,
         )
 
     def export_dpo(
@@ -394,52 +409,16 @@ class DataExporter:
                     dpo_pairs.append(pair)
                     split_counts[split] += 1
 
-            file_hash = hashlib.sha256()
-            with output_path.open("w", encoding="utf-8") as f:
-                for item in dpo_pairs:
-                    line = json.dumps(item, ensure_ascii=False) + "\n"
-                    f.write(line)
-                    file_hash.update(line.encode("utf-8"))
-
         finally:
             sim_conn.close()
 
-        sha256 = file_hash.hexdigest()
-        audit_id = f"exp-{uuid.uuid4().hex[:12]}"
-        now = utc_now()
-
-        if self.wb_db_path:
-            conn = get_connection(self.wb_db_path)
-            try:
-                with db_transaction(conn) as t_cur:
-                    t_cur.execute(
-                        """INSERT INTO export_audits
-                        (export_id, export_type, criteria_json, output_path, row_count, split_info_json, sha256, created_by, created_at)
-                        VALUES (?, 'dpo', ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            audit_id,
-                            json.dumps({"run_ids": run_ids}),
-                            str(output_path.resolve()),
-                            len(dpo_pairs),
-                            json.dumps(split_counts),
-                            sha256,
-                            created_by,
-                            now,
-                        ),
-                    )
-            finally:
-                conn.close()
-
-        return ExportAuditResponse(
-            export_id=audit_id,
+        return self._finalize_export(
             export_type="dpo",
+            output_path=output_path,
+            rows=dpo_pairs,
             criteria={"run_ids": run_ids},
-            output_path=str(output_path),
-            row_count=len(dpo_pairs),
-            split_info=split_counts,
-            sha256=sha256,
+            split_counts=split_counts,
             created_by=created_by,
-            created_at=now,
         )
 
     def list_audits(self) -> list[ExportAuditResponse]:
@@ -491,28 +470,3 @@ class ExperimentAnalytics:
             )
             for run in run_summaries(self.sim_store)
         ]
-
-    def calculate_metric_stats(self, scores: list[float], metric_name: str) -> MetricStats:
-        n = len(scores)
-        if n == 0:
-            return MetricStats(metric_name=metric_name, count=0, uncertainty_note="无数据")
-        mean = sum(scores) / n
-        if n < 2:
-            return MetricStats(
-                metric_name=metric_name,
-                count=n,
-                mean=mean,
-                min_val=min(scores),
-                max_val=max(scores),
-                uncertainty_note="样本量 n=1，无法估计不确定性/方差",
-            )
-        variance = sum((x - mean) ** 2 for x in scores) / (n - 1)
-        std = math.sqrt(variance)
-        return MetricStats(
-            metric_name=metric_name,
-            count=n,
-            mean=round(mean, 4),
-            std=round(std, 4),
-            min_val=min(scores),
-            max_val=max(scores),
-        )

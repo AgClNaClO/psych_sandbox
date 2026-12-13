@@ -13,6 +13,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
+from contextlib import closing
 from typing import Any, Literal
 from pathlib import Path
 
@@ -23,23 +24,10 @@ from .models import (
     ExpertReviewResponse,
     ReplayValidationResponse,
 )
-from .events import get_event_hub
+from .events import append_event, get_event_hub
 from ..domain import utc_now, AtomicSkill, SessionStage
 from ..skills import SkillRegistry
-from ..therapies import normalize_therapy_id
-
-THERAPY_ASSET_DIR_MAP = {
-    "behavioral": "bt",
-    "bt": "bt",
-    "cbt": "cbt",
-    "cognitive_behavioral": "cbt",
-    "humanistic_existential": "het",
-    "het": "het",
-    "psychodynamic": "pdt",
-    "pdt": "pdt",
-    "postmodern": "pmt",
-    "pmt": "pmt",
-}
+from ..therapies import THERAPY_TO_CODE, normalize_therapy_id, therapy_code
 
 
 class EvolutionValidationError(Exception):
@@ -58,9 +46,12 @@ class SkillEvolutionLab:
             raise EvolutionValidationError("Reviewer identity and registrar are required")
         conn = get_connection(self.db_path)
         try:
-            with db_transaction(conn) as cur:
-                cur.execute("INSERT INTO expert_reviewers VALUES (?, ?, ?, 1)",
-                            (reviewer_id.strip(), reviewer_name.strip(), registered_by.strip()))
+            try:
+                with db_transaction(conn) as cur:
+                    cur.execute("INSERT INTO expert_reviewers VALUES (?, ?, ?, 1)",
+                                (reviewer_id.strip(), reviewer_name.strip(), registered_by.strip()))
+            except sqlite3.IntegrityError as exc:
+                raise EvolutionValidationError("Reviewer already registered") from exc
         finally:
             conn.close()
 
@@ -75,7 +66,7 @@ class SkillEvolutionLab:
                 raise EvolutionValidationError("Release source hash mismatch")
             for skill_id, overlay in release.overlay_skills.items():
                 stage = SessionStage({"early": "case_conceptualization", "conceptualization": "case_conceptualization", "middle": "core_intervention", "intervention": "core_intervention", "late": "consolidation"}.get(overlay["stage"], overlay["stage"]))
-                asset = THERAPY_ASSET_DIR_MAP[release.therapy]
+                asset = THERAPY_TO_CODE[release.therapy]
                 parent = registry.meta_skills.get(overlay["meta_id"]) or registry.meta_skills.get(f"psychagent:{asset}:meta:{overlay['meta_id']}")
                 if not parent or parent.therapy != release.therapy or stage not in parent.stages:
                     raise EvolutionValidationError("Overlay parent must belong to the release therapy and stage")
@@ -111,7 +102,7 @@ class SkillEvolutionLab:
     def load_raw_skill_tree(self, therapy: str) -> dict[str, Any] | None:
         """加载流派原始只读技能树资产（支持单文件与分阶段目录）"""
         norm = normalize_therapy_id(therapy)
-        asset_name = THERAPY_ASSET_DIR_MAP.get(norm, norm)
+        asset_name = therapy_code(norm)
 
         # 1. 单 JSON 文件模式
         for fname in (f"{norm}.json", f"{asset_name}.json"):
@@ -160,7 +151,7 @@ class SkillEvolutionLab:
     def compute_tree_hash(self, therapy: str, overlay: dict[str, Any] | None = None) -> str:
         """计算原始资产加扩展层的规范化哈希"""
         norm_therapy = normalize_therapy_id(therapy)
-        asset_name = THERAPY_ASSET_DIR_MAP.get(norm_therapy, norm_therapy)
+        asset_name = therapy_code(norm_therapy)
 
         hasher = hashlib.sha256()
         single_file = self.assets_dir / f"{norm_therapy}.json"
@@ -234,67 +225,80 @@ class SkillEvolutionLab:
             )
         return release_id
 
-    def get_release(self, release_id: str) -> SkillReleaseResponse | None:
-        conn = get_connection(self.db_path)
-        try:
-            cur = conn.cursor()
-            cur.execute("SELECT * FROM skill_releases WHERE release_id = ?", (release_id,))
-            row = cur.fetchone()
-            if not row:
-                return None
-            cur.execute(
-                "SELECT release_id FROM active_skill_releases WHERE therapy = ?",
-                (row["therapy"],),
-            )
-            act_row = cur.fetchone()
-            is_active = bool(act_row and act_row["release_id"] == release_id)
+    @staticmethod
+    def _row_to_release(row: sqlite3.Row, is_active: bool) -> SkillReleaseResponse:
+        return SkillReleaseResponse(
+            release_id=row["release_id"],
+            therapy=row["therapy"],
+            name=row["name"],
+            description=row["description"],
+            tree_hash=row["tree_hash"],
+            parent_release_id=row["parent_release_id"],
+            overlay_skills=json.loads(row["overlay_skills_json"]),
+            created_by=row["created_by"],
+            created_at=row["created_at"],
+            is_active=is_active,
+        )
 
-            return SkillReleaseResponse(
-                release_id=row["release_id"],
-                therapy=row["therapy"],
-                name=row["name"],
-                description=row["description"],
-                tree_hash=row["tree_hash"],
-                parent_release_id=row["parent_release_id"],
-                overlay_skills=json.loads(row["overlay_skills_json"]),
-                created_by=row["created_by"],
-                created_at=row["created_at"],
-                is_active=is_active,
-            )
-        finally:
-            conn.close()
+    @staticmethod
+    def _row_to_proposal(row: sqlite3.Row) -> SkillProposalResponse:
+        return SkillProposalResponse(
+            proposal_id=row["proposal_id"],
+            therapy=row["therapy"],
+            base_release_id=row["base_release_id"],
+            title=row["title"],
+            target_skill_id=row["target_skill_id"],
+            parent_meta_id=row["parent_meta_id"],
+            stage=row["stage"],
+            content=json.loads(row["content_json"]),
+            status=row["status"],
+            justification=row["justification"],
+            author=row["author"],
+            validation_summary=json.loads(row["validation_summary_json"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def get_release(self, release_id: str) -> SkillReleaseResponse | None:
+        with closing(get_connection(self.db_path)) as conn:
+            row = conn.execute(
+                """SELECT r.*, CASE WHEN a.release_id IS NOT NULL THEN 1 ELSE 0 END AS is_active
+                   FROM skill_releases r
+                   LEFT JOIN active_skill_releases a
+                     ON a.therapy = r.therapy AND a.release_id = r.release_id
+                   WHERE r.release_id = ?""",
+                (release_id,),
+            ).fetchone()
+            return self._row_to_release(row, bool(row["is_active"])) if row else None
 
     def get_active_release(self, therapy: str) -> SkillReleaseResponse | None:
         norm_therapy = normalize_therapy_id(therapy)
-        conn = get_connection(self.db_path)
-        try:
-            cur = conn.cursor()
-            cur.execute(
-                "SELECT release_id FROM active_skill_releases WHERE therapy = ?",
+        with closing(get_connection(self.db_path)) as conn:
+            row = conn.execute(
+                """SELECT r.*
+                   FROM active_skill_releases a
+                   JOIN skill_releases r ON r.release_id = a.release_id
+                   WHERE a.therapy = ?""",
                 (norm_therapy,),
-            )
-            row = cur.fetchone()
-            if row:
-                return self.get_release(row["release_id"])
-            return None
-        finally:
-            conn.close()
+            ).fetchone()
+            return self._row_to_release(row, True) if row else None
 
     def list_releases(self, therapy: str | None = None) -> list[SkillReleaseResponse]:
-        conn = get_connection(self.db_path)
-        try:
-            cur = conn.cursor()
+        with closing(get_connection(self.db_path)) as conn:
+            base_sql = (
+                "SELECT r.*, CASE WHEN a.release_id IS NOT NULL THEN 1 ELSE 0 END AS is_active "
+                "FROM skill_releases r LEFT JOIN active_skill_releases a "
+                "ON a.therapy = r.therapy AND a.release_id = r.release_id"
+            )
             if therapy:
                 norm_therapy = normalize_therapy_id(therapy)
-                cur.execute(
-                    "SELECT release_id FROM skill_releases WHERE therapy = ? ORDER BY created_at DESC",
+                rows = conn.execute(
+                    base_sql + " WHERE r.therapy = ? ORDER BY r.created_at DESC, r.rowid DESC",
                     (norm_therapy,),
-                )
+                ).fetchall()
             else:
-                cur.execute("SELECT release_id FROM skill_releases ORDER BY created_at DESC")
-            return [self.get_release(r["release_id"]) for r in cur.fetchall()]
-        finally:
-            conn.close()
+                rows = conn.execute(base_sql + " ORDER BY r.created_at DESC, r.rowid DESC").fetchall()
+            return [self._row_to_release(r, bool(r["is_active"])) for r in rows]
 
     def rollback_release(self, therapy: str, target_release_id: str) -> SkillReleaseResponse:
         """回滚活动技能版本指针到指定的历史发布"""
@@ -378,47 +382,25 @@ class SkillEvolutionLab:
             conn.close()
 
     def get_proposal(self, proposal_id: str) -> SkillProposalResponse | None:
-        conn = get_connection(self.db_path)
-        try:
-            cur = conn.cursor()
-            cur.execute("SELECT * FROM skill_proposals WHERE proposal_id = ?", (proposal_id,))
-            row = cur.fetchone()
-            if not row:
-                return None
-            return SkillProposalResponse(
-                proposal_id=row["proposal_id"],
-                therapy=row["therapy"],
-                base_release_id=row["base_release_id"],
-                title=row["title"],
-                target_skill_id=row["target_skill_id"],
-                parent_meta_id=row["parent_meta_id"],
-                stage=row["stage"],
-                content=json.loads(row["content_json"]),
-                status=row["status"],
-                justification=row["justification"],
-                author=row["author"],
-                validation_summary=json.loads(row["validation_summary_json"]),
-                created_at=row["created_at"],
-                updated_at=row["updated_at"],
-            )
-        finally:
-            conn.close()
+        with closing(get_connection(self.db_path)) as conn:
+            row = conn.execute(
+                "SELECT * FROM skill_proposals WHERE proposal_id = ?", (proposal_id,)
+            ).fetchone()
+            return self._row_to_proposal(row) if row else None
 
     def list_proposals(self, therapy: str | None = None) -> list[SkillProposalResponse]:
-        conn = get_connection(self.db_path)
-        try:
-            cur = conn.cursor()
+        with closing(get_connection(self.db_path)) as conn:
             if therapy:
                 norm_therapy = normalize_therapy_id(therapy)
-                cur.execute(
-                    "SELECT proposal_id FROM skill_proposals WHERE therapy = ? ORDER BY created_at DESC",
+                rows = conn.execute(
+                    "SELECT * FROM skill_proposals WHERE therapy = ? ORDER BY created_at DESC, rowid DESC",
                     (norm_therapy,),
-                )
+                ).fetchall()
             else:
-                cur.execute("SELECT proposal_id FROM skill_proposals ORDER BY created_at DESC")
-            return [self.get_proposal(r["proposal_id"]) for r in cur.fetchall()]
-        finally:
-            conn.close()
+                rows = conn.execute(
+                    "SELECT * FROM skill_proposals ORDER BY created_at DESC, rowid DESC"
+                ).fetchall()
+            return [self._row_to_proposal(r) for r in rows]
 
     def record_replay_validation(
         self,
@@ -429,18 +411,19 @@ class SkillEvolutionLab:
         diff_summary: str,
     ) -> ReplayValidationResponse:
         """记录固定上下文回放或独立仿真验证结果"""
-        proposal = self.get_proposal(proposal_id)
-        if not proposal or proposal.status not in {"draft", "replayed", "simulated"}:
-            raise EvolutionValidationError("Proposal is not open for validation")
         if replay_type not in {"fixed_context", "simulation"} or not candidate_outputs or not baseline_outputs or not diff_summary.strip():
             raise EvolutionValidationError("Validation requires candidate, baseline and comparison evidence")
-        if replay_type == "simulation" and proposal.status not in {"replayed", "simulated"}:
-            raise EvolutionValidationError("Fixed-context replay must precede simulation")
         val_id = f"val-{uuid.uuid4().hex[:12]}"
         now = utc_now()
-        conn = get_connection(self.db_path)
-        try:
+        with closing(get_connection(self.db_path)) as conn:
             with db_transaction(conn) as cur:
+                row = cur.execute(
+                    "SELECT status FROM skill_proposals WHERE proposal_id = ?", (proposal_id,)
+                ).fetchone()
+                if not row or row["status"] not in {"draft", "replayed", "simulated"}:
+                    raise EvolutionValidationError("Proposal is not open for validation")
+                if replay_type == "simulation" and row["status"] not in {"replayed", "simulated"}:
+                    raise EvolutionValidationError("Fixed-context replay must precede simulation")
                 cur.execute(
                     """INSERT INTO replay_validations
                     (validation_id, proposal_id, replay_type, status,
@@ -456,16 +439,16 @@ class SkillEvolutionLab:
                         now,
                     ),
                 )
-                target_status = "replayed" if replay_type == "fixed_context" else "simulated"
+                # 已完成 simulation 验证时补录 fixed_context 不应把状态回退为 replayed
+                target_status = "simulated" if (replay_type == "simulation" or row["status"] == "simulated") else "replayed"
                 cur.execute(
                     "UPDATE skill_proposals SET status = ?, updated_at = ? WHERE proposal_id = ?",
                     (target_status, now, proposal_id),
                 )
-            self.events.emit(
-                "skills",
-                "validation_recorded",
-                {"proposal_id": proposal_id, "replay_type": replay_type},
-            )
+                append_event(
+                    cur, "skills", "validation_recorded",
+                    {"proposal_id": proposal_id, "replay_type": replay_type},
+                )
             return ReplayValidationResponse(
                 validation_id=val_id,
                 proposal_id=proposal_id,
@@ -476,8 +459,6 @@ class SkillEvolutionLab:
                 diff_summary=diff_summary,
                 created_at=now,
             )
-        finally:
-            conn.close()
 
     def submit_expert_review(
         self,
@@ -489,24 +470,28 @@ class SkillEvolutionLab:
         checklist: dict[str, bool],
     ) -> ExpertReviewResponse:
         """提交真实专家审核记录。强制作者回避原则。"""
-        proposal = self.get_proposal(proposal_id)
-        if not proposal:
-            raise EvolutionValidationError("Proposal not found")
-
-        # 严格回避原则：作者不能审核自己的提案
-        if proposal.author.strip().lower() == reviewer_id.strip().lower() or proposal.author.strip().lower() == reviewer_name.strip().lower():
-            raise EvolutionValidationError("Author cannot review their own proposal (conflict of interest)")
-
-        if not rationale or len(rationale.strip()) < 10:
-            raise EvolutionValidationError("Expert review rationale must be substantive (at least 10 chars)")
-
         review_id = f"rev-{uuid.uuid4().hex[:12]}"
         now = utc_now()
-        conn = get_connection(self.db_path)
-        try:
+        with closing(get_connection(self.db_path)) as conn:
             with db_transaction(conn) as cur:
+                proposal = cur.execute(
+                    "SELECT author, status FROM skill_proposals WHERE proposal_id = ?",
+                    (proposal_id,),
+                ).fetchone()
+                if not proposal:
+                    raise EvolutionValidationError("Proposal not found")
+                if proposal["status"] in {"published", "rejected"}:
+                    raise EvolutionValidationError(f"Cannot review a {proposal['status']} proposal")
+
+                # 严格回避原则：作者不能审核自己的提案（优先级高于理由长度校验）
+                author_norm = proposal["author"].strip().lower()
+                if author_norm == reviewer_id.strip().lower() or author_norm == reviewer_name.strip().lower():
+                    raise EvolutionValidationError("Author cannot review their own proposal (conflict of interest)")
+                if not rationale or len(rationale.strip()) < 10:
+                    raise EvolutionValidationError("Expert review rationale must be substantive (at least 10 chars)")
+
                 if verdict == "approve":
-                    if proposal.status != "simulated":
+                    if proposal["status"] != "simulated":
                         raise EvolutionValidationError("Approval requires replay and independent simulation")
                     cur.execute("SELECT reviewer_name FROM expert_reviewers WHERE reviewer_id = ? AND active = 1", (reviewer_id,))
                     registered = cur.fetchone()
@@ -543,11 +528,10 @@ class SkillEvolutionLab:
                     "UPDATE skill_proposals SET status = ?, updated_at = ? WHERE proposal_id = ?",
                     (new_status, now, proposal_id),
                 )
-            self.events.emit(
-                "skills",
-                "review_submitted",
-                {"proposal_id": proposal_id, "verdict": verdict, "reviewer": reviewer_name},
-            )
+                append_event(
+                    cur, "skills", "review_submitted",
+                    {"proposal_id": proposal_id, "verdict": verdict, "reviewer": reviewer_name},
+                )
             return ExpertReviewResponse(
                 review_id=review_id,
                 proposal_id=proposal_id,
@@ -558,8 +542,6 @@ class SkillEvolutionLab:
                 checklist=checklist,
                 created_at=now,
             )
-        finally:
-            conn.close()
 
     def publish_approved_proposal(
         self,
@@ -567,41 +549,59 @@ class SkillEvolutionLab:
         published_by: str,
         release_name: str,
     ) -> SkillReleaseResponse:
-        """将已通过专家审核的提案合并到扩展层，并发布不可变新快照"""
-        proposal = self.get_proposal(proposal_id)
-        if not proposal or proposal.status != "approved":
-            raise EvolutionValidationError("Only expert-approved proposals can be published")
-
-        base_release = self.get_release(proposal.base_release_id)
-        current_overlay = dict(base_release.overlay_skills) if base_release else {}
-
-        target_id = proposal.target_skill_id or f"overlay:{proposal.therapy}:skill:{uuid.uuid4().hex[:8]}"
-        current_overlay[target_id] = {
-            "meta_id": proposal.parent_meta_id,
-            "stage": proposal.stage,
-            "data": proposal.content,
-        }
-
-        new_release = self.create_release(
-            therapy=proposal.therapy,
-            name=release_name,
-            description=f"Published proposal: {proposal.title}",
-            created_by=published_by,
-            overlay_skills=current_overlay,
-            parent_release_id=proposal.base_release_id,
-            set_active=True,
-        )
-
+        """将已通过专家审核的提案在单事务内合并到当前活动扩展层，并发布不可变新快照"""
         now = utc_now()
-        conn = get_connection(self.db_path)
-        try:
+        with closing(get_connection(self.db_path)) as conn:
             with db_transaction(conn) as cur:
+                p_row = cur.execute(
+                    "SELECT * FROM skill_proposals WHERE proposal_id = ?",
+                    (proposal_id,),
+                ).fetchone()
+                if not p_row or p_row["status"] != "approved":
+                    raise EvolutionValidationError("Only expert-approved proposals can be published")
+                proposal = self._row_to_proposal(p_row)
+
+                # 优先基于当前活动发布指针合并，避免静默覆盖并发已发布的其他技能更改
+                active_row = cur.execute(
+                    """SELECT r.release_id, r.overlay_skills_json
+                       FROM active_skill_releases a
+                       JOIN skill_releases r ON r.release_id = a.release_id
+                       WHERE a.therapy = ?""",
+                    (proposal.therapy,),
+                ).fetchone()
+                if active_row:
+                    parent_release_id = active_row["release_id"]
+                    current_overlay = json.loads(active_row["overlay_skills_json"])
+                else:
+                    base_row = cur.execute(
+                        "SELECT overlay_skills_json FROM skill_releases WHERE release_id = ?",
+                        (proposal.base_release_id,),
+                    ).fetchone()
+                    parent_release_id = proposal.base_release_id
+                    current_overlay = json.loads(base_row["overlay_skills_json"]) if base_row else {}
+
+                target_id = proposal.target_skill_id or f"overlay:{proposal.therapy}:skill:{uuid.uuid4().hex[:8]}"
+                current_overlay[target_id] = {
+                    "meta_id": proposal.parent_meta_id,
+                    "stage": proposal.stage,
+                    "data": proposal.content,
+                }
+                release_id = self.write_release(
+                    cur,
+                    proposal.therapy,
+                    release_name,
+                    f"Published proposal: {proposal.title}",
+                    published_by,
+                    current_overlay,
+                    parent_release_id,
+                    set_active=True,
+                )
                 cur.execute(
                     "UPDATE skill_proposals SET status = 'published', updated_at = ? WHERE proposal_id = ?",
                     (now, proposal_id),
                 )
-            self.events.emit("skills", "proposal_published", {"proposal_id": proposal_id})
-        finally:
-            conn.close()
-
-        return new_release
+                append_event(
+                    cur, "skills", "proposal_published",
+                    {"proposal_id": proposal_id, "release_id": release_id},
+                )
+            return self.get_release(release_id)

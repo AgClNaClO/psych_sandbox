@@ -116,7 +116,7 @@ export function SimulationConfig({ cases, onCasesLoaded, onStart, ready, loading
           <span aria-live="polite">{casesLoading ? '正在加载…' : casesError ? '加载失败' : `${cases.length} 个案例`}</span>
         </div>
         <select id="therapy-filter" value={therapyFilter} disabled={casesLoading || !!casesError}
-          onChange={event => setTherapyFilter(event.target.value)}>
+          onChange={event => { setTherapyFilter(event.target.value); setSearch(''); }}>
           <option value="all">全部流派</option>
           {groupedCases.map(({ id, name, items }) => <option key={id} value={id}>
             {id.toUpperCase()} · {name}（{casesLoading || casesError ? '—' : items.length}）

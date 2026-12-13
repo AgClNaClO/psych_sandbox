@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from ..datasets import CaseRepository
-from ..therapies import list_therapy_profiles, normalize_therapy_id
+from ..therapies import list_therapy_profiles, normalize_therapy_id, therapy_code
 from ..artifacts import find_run_dir, runs_with_reports
+from .db import open_readonly_sqlite
 from .models import (
     CaseSummary,
     RunDetailProjection,
@@ -47,22 +48,6 @@ def list_therapy_definitions() -> list[dict[str, Any]]:
     return therapies
 
 
-def _to_standard_therapy_code(therapy: str) -> str:
-    s = str(therapy).strip().lower().replace("-", "_")
-    mapping = {
-        "behavioral": "bt",
-        "bt": "bt",
-        "cbt": "cbt",
-        "humanistic_existential": "het",
-        "het": "het",
-        "psychodynamic": "pdt",
-        "pdt": "pdt",
-        "postmodern": "pmt",
-        "pmt": "pmt",
-    }
-    return mapping.get(s, s)
-
-
 def list_case_summaries(repo: CaseRepository) -> list[CaseSummary]:
     summaries = []
     for case in repo.list():
@@ -75,7 +60,7 @@ def list_case_summaries(repo: CaseRepository) -> list[CaseSummary]:
         summaries.append(
             CaseSummary(
                 case_id=case.case_id,
-                therapy=_to_standard_therapy_code(case.therapy),
+                therapy=therapy_code(case.therapy),
                 title=st.name or case.case_id,
                 client_name=st.name or "匿名来访者",
                 client_gender=st.gender or "未知",
@@ -89,9 +74,19 @@ def list_case_summaries(repo: CaseRepository) -> list[CaseSummary]:
 
 
 def _get_store_connection(store: SQLiteStore) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"{store.path.resolve().as_uri()}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return open_readonly_sqlite(store.path)
+
+
+def _redact_secrets(value: Any) -> Any:
+    """递归遮蔽配置字典中的敏感密钥字段。"""
+    if isinstance(value, dict):
+        return {
+            key: ("***" if "api_key" in str(key).lower() and item else _redact_secrets(item))
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_secrets(item) for item in value]
+    return value
 
 
 def _score(data: dict, *keys: str) -> float | None:
@@ -258,10 +253,7 @@ def get_run_detail(
     if holistic_report is not None and not holistic_report.get("summary"):
         holistic_report["summary"] = _report_summary(holistic_report)
 
-    config_dict = json.loads(run_row["config_json"]) if run_row["config_json"] else {}
-    # 清理密钥敏感字段
-    if "api_key" in config_dict:
-        config_dict["api_key"] = "***"
+    config_dict = _redact_secrets(json.loads(run_row["config_json"]) if run_row["config_json"] else {})
 
     # The requested total belongs to this invocation, not config.session_count
     # (which can still contain the YAML default). Missing artifacts stay readable.

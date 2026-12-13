@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import './MemoryDetails.css';
 
 interface Fact { content: string; evidence_session?: number; evidence_turn?: number }
 interface Task { text: string; source_session?: number; needs_verification?: boolean }

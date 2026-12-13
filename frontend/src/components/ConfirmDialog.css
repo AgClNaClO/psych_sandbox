@@ -1,0 +1,26 @@
+.confirm-dialog {
+  width: min(420px, calc(100vw - 24px));
+  padding: 20px 22px;
+}
+
+.confirm-dialog h2 {
+  font-size: 16px;
+  font-weight: 650;
+  color: var(--text-main);
+  margin: 0 0 10px;
+}
+
+.confirm-dialog-message {
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--text-secondary);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.confirm-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 18px;
+}

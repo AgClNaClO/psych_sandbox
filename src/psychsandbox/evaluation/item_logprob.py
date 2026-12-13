@@ -164,8 +164,14 @@ def ratings_from_choice(choice: Any, *, expected_ids: tuple[str, ...],
             if not isinstance(sampled, str) or sampled.encode("utf-8") != piece:
                 raise LogprobScoringUnsupported("sampled score token text disagrees with bytes")
             numeric_distribution([token], band=band)
-            if not any(_field(entry, "token") == sampled for entry in candidates):
+            matched_candidate = next(
+                (entry for entry in candidates if _field(entry, "token") == sampled),
+                None,
+            )
+            if matched_candidate is None:
                 candidates.append(token)
+            elif abs(float(_field(matched_candidate, "logprob")) - float(_field(token, "logprob"))) > 1e-6:
+                raise LogprobScoringUnsupported("sampled score token logprob disagrees with top_logprobs")
             # Validate the entire observed distribution, including non-numeric tokens.
             numeric_distribution(candidates, band=band)
             candidates = [entry for entry in candidates

@@ -154,12 +154,19 @@ _PROFILES = {
 }
 
 
-_ALIASES = {
+CODE_TO_THERAPY: dict[str, str] = {
     "bt": "behavioral",
     "cbt": "cbt",
     "het": "humanistic_existential",
     "pdt": "psychodynamic",
     "pmt": "postmodern",
+}
+THERAPY_TO_CODE: dict[str, str] = {
+    therapy_id: code for code, therapy_id in CODE_TO_THERAPY.items()
+}
+
+_ALIASES = {
+    **CODE_TO_THERAPY,
     "behavioral": "behavioral",
     "humanistic_existential": "humanistic_existential",
     "psychodynamic": "psychodynamic",
@@ -172,10 +179,15 @@ def normalize_therapy_id(therapy_id: str) -> str:
     try:
         return _ALIASES[normalized]
     except KeyError as exc:
-        supported = ", ".join(("bt", "cbt", "het", "pdt", "pmt"))
+        supported = ", ".join(CODE_TO_THERAPY)
         raise ValueError(
             f"Unsupported therapy {therapy_id!r}; supported codes: {supported}"
         ) from exc
+
+
+def therapy_code(therapy_id: str) -> str:
+    """返回规范化流派对应的短编码（如 behavioral -> bt）。"""
+    return THERAPY_TO_CODE[normalize_therapy_id(therapy_id)]
 
 
 def get_therapy_profile(therapy_id: str) -> TherapyProfile:

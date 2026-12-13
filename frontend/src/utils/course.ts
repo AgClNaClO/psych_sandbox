@@ -7,9 +7,25 @@ export function isSendKey(event: { key: string; shiftKey: boolean; isComposing: 
   return event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229;
 }
 
-// The retry repeats the same logical operation, including its original message ID.
+/**
+ * 仅当滚动条位于底部阈值范围内时允许自动随新消息滚底，避免用户向上翻阅历史时被强行拉回底部。
+ */
+export function shouldAutoScroll(
+  scrollHeight: number,
+  scrollTop: number,
+  clientHeight: number,
+  threshold = 80,
+): boolean {
+  return scrollHeight - scrollTop - clientHeight <= threshold;
+}
+
+// 遇到乐观锁版本冲突时携带相同的 operation_id 和 message_id 幂等重试。
 export async function submitOperation(
-  course: Course, session: CourseSessionDetail, kind: CourseAction, text: string, stillSelected: () => boolean,
+  course: Course,
+  session: CourseSessionDetail,
+  kind: CourseAction,
+  text: string,
+  stillSelected: () => boolean,
 ) {
   const id = course.course_id;
   const index = session.session_index;
@@ -19,7 +35,10 @@ export async function submitOperation(
     if (kind === 'opening') return api.triggerOpening(id, index, operation, version);
     if (kind === 'close') return api.closeCurrentSession(id, index, operation, version);
     return api.sendMessage(id, index, {
-      message_id: message, operation_id: operation, expected_version: version, content: text,
+      message_id: message,
+      operation_id: operation,
+      expected_version: version,
+      content: text,
       source: course.input_mode === 'roleplay' ? 'participant_roleplay' : 'participant_natural',
     });
   };

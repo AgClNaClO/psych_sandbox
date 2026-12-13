@@ -11,10 +11,11 @@ from ..domain import (
     HiddenFact,
     ResistancePatternType,
 )
+from ..evidence_text import normalize_lexical_text
 
 
 def normalize_disclosure_text(value: str) -> str:
-    return re.sub(r"[\W_]+", "", value.casefold(), flags=re.UNICODE)
+    return normalize_lexical_text(value)
 
 
 @dataclass(slots=True)

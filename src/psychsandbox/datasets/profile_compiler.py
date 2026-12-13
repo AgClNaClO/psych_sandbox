@@ -627,6 +627,6 @@ def _session_scope(content: str, plans: list[SessionPlan]) -> list[int]:
     matched: list[int] = []
     for plan in plans:
         planning_text = " ".join(plan.persona_links + plan.case_materials)
-        if any(probe in planning_text or planning_text.find(probe) >= 0 for probe in probes):
+        if any(probe in planning_text for probe in probes):
             matched.append(plan.session_index)
     return matched

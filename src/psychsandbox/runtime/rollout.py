@@ -458,6 +458,14 @@ class SessionRolloutRunner:
                 replacements = []
                 for original in failed:
                     original.replaced = True
+                    # 规范候选评分失败后解除去重键占用，允许补采出的同对话候选重新进入评分
+                    key = original.summary.dialogue_hash
+                    if seen.get(key) is original:
+                        del seen[key]
+                    if key in identical:
+                        identical[key] = [item for item in identical[key] if item is not original]
+                        if not identical[key]:
+                            del identical[key]
                     replacement = make_candidate(len(candidates) + 1)
                     replacements.append(replacement)
                     save_candidate(replacement)

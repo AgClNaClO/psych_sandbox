@@ -1,0 +1,99 @@
+.skill-review .insight-muted {
+  margin-bottom: 8px;
+}
+
+.skill-review-item {
+  border-top: 1px solid var(--border-color);
+  padding: 8px 0;
+  font-size: 12px;
+}
+
+.skill-review-item summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  color: var(--text-main);
+}
+
+.skill-review-item summary .tag {
+  margin-left: 6px;
+  white-space: nowrap;
+}
+
+.skill-review-body {
+  display: grid;
+  gap: 7px;
+  padding-top: 8px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.skill-review-body small {
+  color: var(--text-muted);
+}
+
+.skill-review-definition {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+
+.skill-review-definition h5,
+.skill-review-definition p {
+  margin-bottom: 5px;
+}
+
+.skill-review-definition dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 3px 8px;
+}
+
+.skill-review-definition dt {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.skill-review-definition dd {
+  margin: 0;
+}
+
+.skill-review-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.skill-review-error {
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.skill-evidence {
+  padding: 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  margin-top: 4px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.skill-evidence > strong {
+  color: var(--primary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.skill-evidence blockquote {
+  border-left: 2px solid var(--primary-border);
+  padding-left: 9px;
+  margin: 8px 0;
+  color: var(--text-secondary);
+  line-height: 1.7;
+}
+
+.skill-evidence p {
+  color: var(--text-muted);
+  line-height: 1.7;
+}

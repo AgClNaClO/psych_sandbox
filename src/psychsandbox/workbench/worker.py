@@ -13,6 +13,7 @@ from contextlib import closing
 import json
 from pathlib import Path
 import signal
+import sqlite3
 import sys
 import traceback
 import time
@@ -124,11 +125,24 @@ class WorkbenchWorker:
         self._running = False
 
     async def _heartbeat_loop(self, job_id: str, attempt: int) -> None:
+        transient_failures = 0
         while self._running:
             await asyncio.sleep(self.heartbeat_interval)
-            valid, stop_req, cancel_req = self.job_manager.heartbeat(
-                job_id, attempt, self.worker_id, lease_seconds=self.lease_seconds
-            )
+            if not self._running:
+                return
+            try:
+                valid, stop_req, cancel_req = await asyncio.to_thread(
+                    self.job_manager.heartbeat,
+                    job_id, attempt, self.worker_id, self.lease_seconds,
+                )
+                transient_failures = 0
+            except sqlite3.OperationalError as exc:
+                transient_failures += 1
+                if transient_failures < 3:
+                    print(f"[{self.worker_id}] 心跳遇瞬时锁异常，重试({transient_failures}/3): {exc}", file=sys.stderr)
+                    await asyncio.sleep(1.0)
+                    continue
+                raise
             if not valid:
                 print(f"[{self.worker_id}] 任务 {job_id} 租约失效或已被抢占，退出执行")
                 break
@@ -149,7 +163,9 @@ class WorkbenchWorker:
             else:
                 raise ValueError(f"Unknown job kind: {kind}")
         except asyncio.CancelledError:
-            self._mark_cancelled(job)
+            current = await asyncio.to_thread(self.job_manager.get_job, job.job_id)
+            if self._cancel_requested_for_job or (current and current.cancel_requested):
+                self._mark_cancelled(job)
             raise
         except Exception as exc:
             traceback.print_exc()
@@ -159,9 +175,14 @@ class WorkbenchWorker:
             ):
                 current = self.job_manager.get_job(job.job_id)
                 if current is not None:
+                    event_type = "job_requeued" if current.status == "queued" else "job_failed"
                     self.event_hub.emit(
-                        f"job:{job.job_id}", "job_requeued" if current.status == "queued" else "job_failed",
+                        f"job:{job.job_id}", event_type,
                         {"job_id": job.job_id, "error": str(exc)},
+                    )
+                    self.event_hub.emit(
+                        "jobs", event_type,
+                        {"job_id": job.job_id, "kind": job.kind, "status": current.status},
                     )
 
         finally:
@@ -174,6 +195,10 @@ class WorkbenchWorker:
     def _mark_cancelled(self, job: JobResponse) -> None:
         if self.job_manager.mark_cancelled_job(job.job_id, job.attempt, self.worker_id):
             self.event_hub.emit(f"job:{job.job_id}", "job_cancelled", {"job_id": job.job_id})
+            self.event_hub.emit(
+                "jobs", "job_cancelled",
+                {"job_id": job.job_id, "kind": job.kind, "status": "cancelled"},
+            )
 
     def _release_ids(self, job: JobResponse, run_id: str | None = None) -> list[str]:
         conn = get_connection(self.db_path)
@@ -335,9 +360,11 @@ class WorkbenchWorker:
         if run_status == "stopped":
             if self.job_manager.mark_stopped_job(job.job_id, job.attempt, self.worker_id, res_dict):
                 self.event_hub.emit(f"job:{job.job_id}", "job_stopped", res_dict)
+                self.event_hub.emit("jobs", "job_stopped", {"job_id": job.job_id, "kind": job.kind, "status": "stopped"})
         else:
             if self.job_manager.complete_job(job.job_id, job.attempt, self.worker_id, res_dict):
                 self.event_hub.emit(f"job:{job.job_id}", "job_succeeded", res_dict)
+                self.event_hub.emit("jobs", "job_succeeded", {"job_id": job.job_id, "kind": job.kind, "status": "succeeded"})
 
     async def _run_course_job(self, job: JobResponse) -> None:
         payload = job.payload
@@ -349,6 +376,8 @@ class WorkbenchWorker:
         lab = SkillEvolutionLab(self.db_path, config.project_root / "assets/skills/sect")
         release_ids = self._release_ids(job)
         course = CourseManager(self.db_path).get_course(course_id)
+        if course is None:
+            raise ValueError(f"Course {course_id} not found")
         if course.skill_release_id:
             release = lab.get_release(course.skill_release_id)
             if not release or release.therapy != course.therapy:
@@ -372,6 +401,10 @@ class WorkbenchWorker:
             self.event_hub.emit(
                 f"job:{job.job_id}", "job_succeeded",
                 {"course_id": course_id, "operation_id": operation_id},
+            )
+            self.event_hub.emit(
+                "jobs", "job_succeeded",
+                {"job_id": job.job_id, "kind": job.kind, "status": "succeeded"},
             )
 
 

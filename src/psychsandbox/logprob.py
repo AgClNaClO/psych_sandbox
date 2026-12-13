@@ -185,67 +185,6 @@ def rating_from_top_logprobs(
     return NumericRating(value=value, mass=mass, band=band, distribution=distribution)
 
 
-def rating_from_choice(
-    choice: Any,
-    *,
-    band: RatingBand,
-    mass_floor: float = DEFAULT_MASS_FLOOR,
-) -> NumericRating:
-    """Score a chat completion choice from its first generated token.
-
-    A response without a ``top_logprobs`` payload is reported as unsupported so
-    that the caller fails loudly instead of scoring a single sampled token as if
-    it carried the whole distribution.
-    """
-    logprobs = _field(choice, "logprobs")
-    content = _field(logprobs, "content")
-    if not content:
-        raise LogprobScoringUnsupported(
-            "the response carried no logprobs payload; "
-            "verify the endpoint before enabling logprob scoring"
-        )
-    top_logprobs = _field(content[0], "top_logprobs")
-    if not top_logprobs:
-        raise LogprobScoringUnsupported(
-            "the first generated token carried no top_logprobs; "
-            "request top_logprobs explicitly before enabling logprob scoring"
-        )
-    return rating_from_top_logprobs(top_logprobs, band=band, mass_floor=mass_floor)
-
-
-def build_rating_prompt(
-    template: str,
-    *,
-    instrument: str,
-    instrument_prompt: str,
-    band: RatingBand,
-    intake: str,
-    dialogue: str,
-) -> str:
-    """Render the logprob rating prompt asset.
-
-    Every placeholder must be resolved: a leftover ``{{`` means the asset and
-    this module drifted apart, which would send an unrendered instruction to the
-    judge.
-    """
-    rendered = template
-    for placeholder, value in (
-        ("{{instrument}}", instrument),
-        ("{{instrument_prompt}}", instrument_prompt),
-        ("{{rating_low}}", str(band[0])),
-        ("{{rating_high}}", str(band[1])),
-        ("{{intake_form}}", intake),
-        ("{{diag}}", dialogue),
-    ):
-        rendered = rendered.replace(placeholder, value)
-    if "{{" in rendered:
-        raise ValueError(
-            "logprob rating prompt still contains an unresolved placeholder; "
-            "check the asset against build_rating_prompt"
-        )
-    return rendered
-
-
 __all__ = [
     "DEFAULT_MASS_FLOOR",
     "DEFAULT_MAX_TOKENS",
@@ -255,10 +194,8 @@ __all__ = [
     "LogprobScoringUnsupported",
     "NumericRating",
     "RatingBand",
-    "build_rating_prompt",
     "logprob_band",
     "numeric_distribution",
     "parse_integer_token",
-    "rating_from_choice",
     "rating_from_top_logprobs",
 ]

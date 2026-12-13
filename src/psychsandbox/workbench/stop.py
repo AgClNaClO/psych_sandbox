@@ -29,7 +29,7 @@ def _workbench_pids() -> list[str]:
         if (process.get("ExecutablePath") or "").casefold() != str(project_python).casefold():
             continue
         if not re.search(
-            r"(?:^|\s)-m\s+psychsandbox\.workbench\.(?:server|worker)(?:\s|$)",
+            r"(?:^|\s)-m\s+psychsandbox\.workbench\.(?:server|worker|skill_experiment_worker)(?:\s|$)",
             process.get("CommandLine") or "",
         ):
             continue

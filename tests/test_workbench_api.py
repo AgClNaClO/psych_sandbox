@@ -1,22 +1,19 @@
-"""科研 Web 工作台 FastAPI 端到端 API 集成回归测试
+"""科研 Web 工作台 REST/SSE API 与安全停止脚本测试。"""
 
-涵盖：
-1. 流派与受控案例投影 API (无未披露事实泄漏)；
-2. 任务调度与会谈边界停止控制 API；
-3. 人工多会谈疗程创建、版本乐观锁与消息发送 API；
-4. 技能实验室扩展层提案、作者回避审核、发布与回滚 API；
-5. 多源评测大盘与 SFT/DPO 合规导出审计 API；
-6. 静态前端资源挂载与服务 API。
-"""
+from __future__ import annotations
+
 import pytest
 from pathlib import Path
 from fastapi.testclient import TestClient
-
 from psychsandbox.workbench.api import create_app
 from psychsandbox.workbench.job_manager import JobManager
 from psychsandbox.runtime.storage import SQLiteStore
+import json
+import subprocess
+from psychsandbox.workbench import stop
 
 
+# --- 来自 test_workbench_api.py ---
 @pytest.fixture
 def workbench_client(tmp_path: Path):
     db_path = str(tmp_path / "test_wb.sqlite3")
@@ -336,3 +333,91 @@ def test_api_frontend_static_serving(workbench_client):
     resp = client.get("/")
     assert resp.status_code == 200
     assert "PsychSandbox Frontend" in resp.text
+
+
+# --- 来自 test_workbench_stop.py ---
+def test_stop_preserves_other_applications_and_other_projects(monkeypatch):
+    project_python = str(Path(stop.__file__).resolve().parents[3] / ".venv/Scripts/python.exe")
+    processes = [
+        {"ProcessId": 101, "ExecutablePath": project_python,
+         "CommandLine": f'"{project_python}" -m psychsandbox.workbench.server --port 8001'},
+        {"ProcessId": 102, "ExecutablePath": project_python,
+         "CommandLine": f'"{project_python}" -m psychsandbox.workbench.worker --lane long'},
+        {"ProcessId": 103, "ExecutablePath": project_python,
+         "CommandLine": f'"{project_python}" -m psychsandbox.cli --help'},
+        {"ProcessId": 104, "ExecutablePath": r"D:\other\.venv\Scripts\python.exe",
+         "CommandLine": r'"D:\other\.venv\Scripts\python.exe" -m psychsandbox.workbench.worker --lane short'},
+        {"ProcessId": 7872, "ExecutablePath": r"C:\other\Manager.exe",
+         "CommandLine": "Manager.exe"},
+    ]
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        if command[0] == "taskkill":
+            pid = command[command.index("/PID") + 1]
+            processes[:] = [process for process in processes if str(process["ProcessId"]) != pid]
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(processes), stderr="")
+
+    monkeypatch.setattr(stop.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        stop.subprocess, "check_output",
+        lambda *args, **kwargs: "TCP    0.0.0.0:8000    0.0.0.0:0    LISTENING    7872\n",
+    )
+
+    assert stop.main(["--check"]) == 1
+    assert [command[0] for command in calls] == ["powershell"]
+    assert stop.main([]) == 0
+
+    assert not any("7872" in str(command) for command in calls)
+    stopped = [command[command.index("/PID") + 1]
+               for command in calls if isinstance(command, list) and command[0] == "taskkill"]
+    assert set(stopped) == {"101", "102"}
+    assert all("/T" in command for command in calls
+               if isinstance(command, list) and command[0] == "taskkill")
+
+
+@pytest.mark.parametrize("exits_after_retry", [True, False])
+def test_stop_rechecks_workbench_processes_after_killing(monkeypatch, exits_after_retry):
+    remaining = iter([["101"], ["102"], [] if exits_after_retry else ["102"]])
+    stopped = []
+
+    def kill(command, **kwargs):
+        assert command[0] == "taskkill"
+        stopped.append(command[command.index("/PID") + 1])
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(stop, "_workbench_pids", lambda: next(remaining))
+    monkeypatch.setattr(stop.subprocess, "run", kill)
+
+    assert stop.main([]) == int(not exits_after_retry)
+    assert stopped == ["101", "102"]
+
+
+@pytest.mark.parametrize("inspection_fails", [False, True])
+def test_launch_preflight_requires_successful_process_inspection(monkeypatch, inspection_fails):
+    def inspect(command, **kwargs):
+        assert command[0] == "powershell"
+        if inspection_fails:
+            raise subprocess.CalledProcessError(1, command)
+        unrelated = {
+            "ProcessId": 123, "ExecutablePath": r"D:\other\.venv\Scripts\python.exe",
+            "CommandLine": r'"D:\other\.venv\Scripts\python.exe" -m psychsandbox.workbench.server',
+        }
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(unrelated))
+
+    monkeypatch.setattr(stop.subprocess, "run", inspect)
+    assert stop.main(["--check"]) == int(inspection_fails)
+
+
+def test_api_skills_invalid_therapy_and_missing_report_and_sse_tail(workbench_client):
+    client, db_path, _ = workbench_client
+
+    assert client.get("/api/skills/releases", params={"therapy": "not_a_therapy"}).status_code == 400
+    assert client.get("/api/skills/proposals", params={"therapy": "not_a_therapy"}).status_code == 400
+    assert client.get("/api/runs/missing-run/report").status_code == 404
+
+    from psychsandbox.workbench.events import get_event_hub
+    hub = get_event_hub(db_path)
+    latest = hub.latest_seq("jobs")
+    assert latest >= 0

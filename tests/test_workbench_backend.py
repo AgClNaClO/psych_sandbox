@@ -1,10 +1,10 @@
-"""工作台任务、事件、人工会谈、技能发布及导出的后端回归。"""
+"""工作台任务管理器、SQLite 锁容错、交互引擎与技能演化状态机测试。"""
+
 from __future__ import annotations
 
 import json
 import pytest
 from pathlib import Path
-
 from psychsandbox.workbench.db import init_db
 from psychsandbox.workbench.job_manager import JobManager
 from psychsandbox.workbench.events import EventHub
@@ -22,8 +22,13 @@ from psychsandbox.workbench.export import DataExporter, _stable_case_split
 from psychsandbox.agents.counselor import CounselorAgent
 from psychsandbox.runtime.storage import SQLiteStore
 from tests.deterministic_gateway import DeterministicGateway
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from psychsandbox.workbench import db
 
 
+# --- 来自 test_workbench_backend.py ---
 @pytest.fixture
 def wb_env(tmp_path: Path):
     db_path = tmp_path / "test_workbench.sqlite3"
@@ -384,3 +389,229 @@ def test_data_export_and_stable_splits(wb_env):
     assert audit_dpo.export_type == "dpo"
     assert audit_dpo.row_count == 0
     assert out_dpo.exists()
+
+
+# --- 来自 test_workbench_db.py ---
+def _locked_database(path, *, wal=False):
+    conn = sqlite3.connect(path, isolation_level=None)
+    if wal:
+        conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("CREATE TABLE retained (value TEXT);")
+    conn.execute("INSERT INTO retained VALUES ('existing data');")
+    conn.execute("BEGIN IMMEDIATE;")
+    return conn
+
+
+def _track_connections(monkeypatch, *, factory=sqlite3.Connection, statements=None):
+    connect = sqlite3.connect
+    opened = []
+
+    def tracked_connect(*args, **kwargs):
+        conn = connect(*args, **kwargs, factory=factory)
+        if statements is not None:
+            conn.set_trace_callback(statements.append)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(db.sqlite3, "connect", tracked_connect)
+    return opened
+
+
+def test_connection_recovers_when_wal_promotion_lock_is_released(tmp_path, monkeypatch):
+    path = tmp_path / "workbench.sqlite3"
+    locker = _locked_database(path)
+    monkeypatch.setattr(db, "_BUSY_TIMEOUT_MS", 1)
+    delays = []
+
+    def release_lock(delay):
+        delays.append(delay)
+        locker.rollback()
+
+    monkeypatch.setattr(db.time, "sleep", release_lock)
+    try:
+        conn = db.get_connection(path)
+        try:
+            assert conn.execute("PRAGMA journal_mode;").fetchone()[0] == "wal"
+            assert conn.execute("SELECT value FROM retained;").fetchone()[0] == "existing data"
+            assert len(delays) == 1
+        finally:
+            conn.close()
+    finally:
+        locker.close()
+
+
+def test_persistent_wal_lock_is_bounded_and_failed_connection_is_closed(tmp_path, monkeypatch):
+    path = tmp_path / "workbench.sqlite3"
+    locker = _locked_database(path)
+    monkeypatch.setattr(db, "_BUSY_TIMEOUT_MS", 1)
+    delays = []
+    monkeypatch.setattr(db.time, "sleep", delays.append)
+    opened = _track_connections(monkeypatch)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            db.get_connection(path)
+        assert len(delays) == 2
+        assert len(opened) == 1
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            opened[0].execute("SELECT 1;")
+        assert locker.in_transaction
+    finally:
+        locker.close()
+
+
+def test_existing_wal_is_not_reset_during_an_active_write(tmp_path, monkeypatch):
+    path = tmp_path / "workbench.sqlite3"
+    locker = _locked_database(path, wal=True)
+    statements = []
+    _track_connections(monkeypatch, statements=statements)
+    try:
+        conn = db.get_connection(path)
+        try:
+            assert conn.execute("SELECT value FROM retained;").fetchone()[0] == "existing data"
+            assert conn.execute("PRAGMA busy_timeout;").fetchone()[0] == 5000
+            assert "PRAGMA journal_mode = WAL;" not in statements
+            assert statements.index("PRAGMA busy_timeout = 5000;") < statements.index("PRAGMA journal_mode;")
+            assert locker.in_transaction
+        finally:
+            conn.close()
+    finally:
+        locker.close()
+
+
+def test_connection_closes_and_does_not_retry_non_lock_errors(tmp_path, monkeypatch):
+    class BrokenConnection(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql == "PRAGMA journal_mode;":
+                raise sqlite3.OperationalError("disk I/O error")
+            return super().execute(sql, *args)
+
+    delays = []
+    monkeypatch.setattr(db.time, "sleep", delays.append)
+    opened = _track_connections(monkeypatch, factory=BrokenConnection)
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
+        db.get_connection(tmp_path / "workbench.sqlite3")
+    assert delays == []
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[0].execute("SELECT 1;")
+
+
+def test_schema_initialization_recovers_after_a_writer_releases_its_lock(tmp_path, monkeypatch):
+    path = tmp_path / "workbench.sqlite3"
+    locker = _locked_database(path, wal=True)
+    monkeypatch.setattr(db, "_BUSY_TIMEOUT_MS", 1)
+    delays = []
+
+    def release_lock(delay):
+        delays.append(delay)
+        locker.rollback()
+
+    monkeypatch.setattr(db.time, "sleep", release_lock)
+    try:
+        db.init_db(path)
+        conn = db.get_connection(path)
+        try:
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table';")}
+            assert {"jobs", "events", "courses"} <= tables
+            assert conn.execute("SELECT value FROM retained;").fetchone()[0] == "existing data"
+            assert len(delays) == 1
+        finally:
+            conn.close()
+    finally:
+        locker.close()
+
+
+def test_schema_errors_are_not_retried_and_connection_is_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "SCHEMA", "CREATE TABLE broken (")
+    delays = []
+    monkeypatch.setattr(db.time, "sleep", delays.append)
+    opened = _track_connections(monkeypatch)
+    with pytest.raises(sqlite3.OperationalError, match="incomplete input"):
+        db.init_db(tmp_path / "workbench.sqlite3")
+    assert delays == []
+    assert len(opened) == 1
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        opened[0].execute("SELECT 1;")
+
+
+def test_api_and_both_workers_can_initialize_the_same_new_database(tmp_path):
+    path = tmp_path / "workbench.sqlite3"
+    start = Barrier(3)
+
+    def initialize(_):
+        start.wait(timeout=10)
+        db.init_db(path)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(initialize, range(3)))
+    conn = db.get_connection(path)
+    try:
+        assert conn.execute("PRAGMA journal_mode;").fetchone()[0] == "wal"
+        assert conn.execute("SELECT count(*) FROM jobs;").fetchone()[0] == 0
+        assert conn.execute("PRAGMA integrity_check;").fetchone()[0] == "ok"
+    finally:
+        conn.close()
+
+def test_single_suggestion_migration_preserves_review(tmp_path):
+    path = tmp_path / "workbench.sqlite3"
+    legacy = db.SUGGESTION_SCHEMA.replace(
+        "  suggestion_index INTEGER NOT NULL DEFAULT 1 CHECK(suggestion_index >= 1),", ""
+    ).replace("PRIMARY KEY(run_id, session_index, suggestion_index)", "PRIMARY KEY(run_id, session_index)")
+    with sqlite3.connect(path) as conn:
+        conn.execute(legacy)
+        conn.execute("INSERT INTO run_skill_suggestions VALUES ('r',1,2,'b','cbt','h','{}','accepted','rel','time')")
+    db.init_db(path)
+    db.init_db(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT suggestion_index, status, release_id, decided_at FROM run_skill_suggestions").fetchall() == [
+            (1, "accepted", "rel", "time")
+        ]
+
+
+def test_db_transaction_rolls_back_on_cancelled_error(tmp_path):
+    import asyncio
+    from contextlib import closing
+    from psychsandbox.workbench.db import db_transaction, get_connection, init_db
+
+    db_path = str(tmp_path / "cancel.sqlite3")
+    init_db(db_path)
+    with closing(get_connection(db_path)) as conn:
+        with pytest.raises(asyncio.CancelledError):
+            with db_transaction(conn) as cur:
+                cur.execute(
+                    "INSERT INTO courses (course_id, therapy, title, input_mode, status, version, created_at, updated_at) "
+                    "VALUES ('c-cancel', 'cbt', 't', 'natural', 'active', 1, 't0', 't0')"
+                )
+                raise asyncio.CancelledError()
+        assert conn.execute("SELECT COUNT(*) FROM courses WHERE course_id = 'c-cancel'").fetchone()[0] == 0
+
+
+def test_job_finish_enforces_cancel_requested_consistency_and_evolution_merges(tmp_path):
+    from psychsandbox.workbench.db import get_connection, init_db
+    from psychsandbox.workbench.evolution import EvolutionValidationError, SkillEvolutionLab
+    from psychsandbox.workbench.job_manager import JobManager
+
+    db_path = str(tmp_path / "wb_reg.sqlite3")
+    init_db(db_path)
+    jm = JobManager(db_path)
+    job = jm.enqueue_job("simulation", "long", {"case_id": "c1"})
+    claimed = jm.claim_job("long", "w1")
+    # 未请求 cancel 時强制结束为 cancelled 必须失败
+    assert jm._finish(job.job_id, claimed.attempt, "w1", "cancelled", {}) is False
+
+    # 技能演化：simulated 状态不能被 fixed_context 验证回退为 replayed，且并发发布叠加前一活跃发布
+    lab = SkillEvolutionLab(db_path)
+    lab.register_reviewer("rev1", "专家甲", "admin")
+    p1 = lab.submit_proposal("cbt", "base_tree", "技能一", None, "285", "intervention", {"name": "S1", "description": "D1", "timing": "T1", "triggers": ["x"]}, "补充干预说明一至少五字", "AuthorA")
+    p2 = lab.submit_proposal("cbt", "base_tree", "技能二", None, "285", "intervention", {"name": "S2", "description": "D2", "timing": "T2", "triggers": ["y"]}, "补充干预说明二至少五字", "AuthorB")
+    for p in (p1, p2):
+        lab.record_replay_validation(p.proposal_id, "fixed_context", {"a": 1}, {"a": 0}, "diff")
+        lab.record_replay_validation(p.proposal_id, "simulation", {"s": 1}, {"s": 0}, "diff")
+        # 再次补录 fixed_context 不可将 simulated 回退为 replayed
+        lab.record_replay_validation(p.proposal_id, "fixed_context", {"a": 2}, {"a": 0}, "diff2")
+        assert lab.get_proposal(p.proposal_id).status == "simulated"
+        lab.submit_expert_review(p.proposal_id, "rev1", "专家甲", "approve", "该技能逻辑清晰且具备实证支撑", {"clinical_safety": True, "evidence_grounding": True})
+    r1 = lab.publish_approved_proposal(p1.proposal_id, "admin", "R1")
+    r2 = lab.publish_approved_proposal(p2.proposal_id, "admin", "R2")
+    assert len(r2.overlay_skills) == 2
+    assert r2.parent_release_id == r1.release_id

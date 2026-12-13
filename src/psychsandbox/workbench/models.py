@@ -47,7 +47,7 @@ class SimulationJobPayload(BaseModel):
 
 JobStatus = Literal["queued", "running", "succeeded", "failed", "stopped", "cancelled"]
 JobLane = Literal["long", "short"]
-JobKind = Literal["simulation", "validation_replay", "validation_simulation", "course_reply", "course_close", "holistic_rescore"]
+JobKind = Literal["simulation", "course_reply", "course_close"]
 
 
 class JobCreateRequest(BaseModel):
@@ -60,8 +60,6 @@ class JobCreateRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_worker_contract(self):
-        if self.kind not in ("simulation", "course_reply", "course_close"):
-            raise ValueError("This job kind is not implemented by the workbench worker")
         expected_lane = "long" if self.kind == "simulation" else "short"
         if self.lane != expected_lane:
             raise ValueError(f"{self.kind} requires the {expected_lane} lane")
@@ -337,16 +335,6 @@ class ExportAuditResponse(BaseModel):
     sha256: str
     created_by: str
     created_at: str
-
-
-class MetricStats(BaseModel):
-    metric_name: str
-    count: int
-    mean: float | None = None
-    std: float | None = None
-    min_val: float | None = None
-    max_val: float | None = None
-    uncertainty_note: str | None = None
 
 
 class ExperimentComparisonRow(BaseModel):

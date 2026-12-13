@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from collections import Counter
 from collections.abc import Mapping
 from typing import Protocol
@@ -13,10 +12,11 @@ from ..domain import (
     DisclosureDecision,
     UnlockedFact,
 )
+from ..evidence_text import normalize_lexical_text
 
 
 def normalize_activation_text(value: str) -> str:
-    return re.sub(r"[\W_]+", "", value.casefold(), flags=re.UNICODE)
+    return normalize_lexical_text(value)
 
 
 LOW_INFORMATION_TAGS = frozenset({"影响", "关系", "事情", "感觉", "问题"})

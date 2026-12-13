@@ -253,6 +253,23 @@ def get_db_path(explicit_path: Path | str | None = None) -> Path:
     return DEFAULT_WORKBENCH_DB
 
 
+def open_readonly_sqlite(path: Path, busy_timeout_ms: int = _BUSY_TIMEOUT_MS) -> sqlite3.Connection:
+    """以只读 URI 模式打开 SQLite 连接并配置锁等待与内存临时表。"""
+    conn = sqlite3.connect(
+        f"{Path(path).resolve().as_uri()}?mode=ro",
+        uri=True,
+        timeout=busy_timeout_ms / 1000,
+    )
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms};")
+        conn.execute("PRAGMA temp_store = MEMORY;")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
 def _retry_busy(operation: Callable[[], _T]) -> _T:
     """Retry idempotent initialization only; never replay application writes."""
     for attempt in range(_INIT_ATTEMPTS):
@@ -307,7 +324,7 @@ def db_transaction(conn: sqlite3.Connection) -> Generator[sqlite3.Cursor, None, 
     try:
         yield cursor
         conn.commit()
-    except Exception:
+    except BaseException:
         conn.rollback()
         raise
     finally:

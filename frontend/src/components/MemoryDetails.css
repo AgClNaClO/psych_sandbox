@@ -1,0 +1,52 @@
+.memory-counts {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.memory-counts > button {
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 8px 0;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.memory-counts strong {
+  font-size: 19px;
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.memory-counts span {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.memory-counts > button:hover,
+.memory-counts > button[aria-expanded="true"] {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.memory-detail-list {
+  margin-top: 10px;
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}
+
+.memory-detail-list ul {
+  padding-left: 18px;
+}
+
+.memory-detail-list small {
+  display: block;
+  color: var(--text-muted);
+}

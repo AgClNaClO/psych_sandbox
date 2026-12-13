@@ -3,6 +3,7 @@ import { GitBranch } from 'lucide-react';
 import { api } from '../services/api';
 import { stageName } from '../utils/display';
 import type { RunSkillSuggestion, SkillReviewDecision, SuggestedSkill } from '../types';
+import './RunSkillReview.css';
 
 const statusLabels = {
   pending: '待审核', accepted: '已采纳', rejected: '已拒绝', skipped: '无需修改', failed: '提取或对比失败',

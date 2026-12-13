@@ -1,4 +1,5 @@
 @echo off
+setlocal
 rem ============================================================
 rem  psych-sandbox simulate launcher
 rem  Double-click to open a CMD window in the project root and run
@@ -35,11 +36,11 @@ if errorlevel 1 (
 rem ---------- Adjustable parameters ----------
 set CASE_ID=psycheval-cbt-001
 set SESSIONS=3
-rem Max counselor turns per session (1..50); 8 matches the runtime default
+rem Max counselor turns per session (1..50); 8 is the quick launcher preset
 set TURNS=8
 set ROLLOUTS=3
-rem Candidate generation/scoring concurrency. Leave empty to follow ROLLOUTS
-rem (no trailing wave with fewer candidates than slots); a number caps the load.
+rem Candidate generation/scoring concurrency. Leave empty to follow MODEL_MAX_CONCURRENCY
+rem (default 3); a number caps the load.
 set ROLLOUT_CONCURRENCY=
 set JUDGE_CONCURRENCY=
 rem 1 = probability-weighted (logprob) scoring ON; 0 = item average (default)

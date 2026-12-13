@@ -14,7 +14,7 @@
 .simulation-progress.is-complete .simulation-progress-track > span { background: #36a48d; }
 .simulation-progress.is-error { border-color: #efd8d7; background: #fffafa; }
 .simulation-progress.is-error .simulation-progress-title, .simulation-progress-error { color: #b65a55; }
-.simulation-progress.is-stopped .simulation-progress-title { color: #7b879a; }
+.simulation-progress.is-stopped .simulation-progress-title { color: var(--text-muted); }
 .candidate-progress-list { display: flex; flex-wrap: wrap; gap: 6px 10px; margin-top: 8px; }
 .candidate-progress { display: grid; grid-template-columns: minmax(0, 1fr) auto; flex: 1; gap: 3px 8px; min-width: 90px; color: #506783; font-size: 11px; }
 .candidate-progress strong { color: #506783; font-size: 11px; font-weight: 500; white-space: nowrap; }
@@ -26,7 +26,7 @@
 .scoring-progress > div > span { display: block; height: 100%; background: #a5bde9; }
 .simulation-progress-caption, .simulation-progress-error { margin-top: 5px; font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
 .simulation-progress-caption { color: #506783; }
-.simulation-progress-meta .progress-reconnecting { color: #aa9271; }
+.simulation-progress-meta .progress-reconnecting { color: var(--warning); }
 @media (max-width: 540px) {
   .simulation-progress { margin: 6px 8px 0; padding: 7px 8px; }
   .simulation-progress-meta { justify-content: flex-start; gap: 5px 8px; }

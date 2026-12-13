@@ -77,8 +77,10 @@ class MemoryViewBuilder:
         dropped_sessions = 0
         dropped_archive = 0
         while True:
+            recent_indices = {item.get("session_index") for item in recent}
+            matched_records = [item for item in records if item.get("session_index") in recent_indices]
             window = self._compose(
-                view, recent, records[-len(recent):] if recent else [], archive, focus,
+                view, recent, matched_records, archive, focus,
                 dropped_sessions, dropped_archive, dropped_focus,
             )
             if self._size(window) + _BUDGET_SLACK <= config.max_chars:

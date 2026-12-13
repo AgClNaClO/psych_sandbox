@@ -1,33 +1,217 @@
-.evaluation-workspace .column-header .btn { padding: 5px 10px; font-size: 12px; }
-.evaluation-workspace h3 { font-size: 14px; margin: 0 0 12px; }
-.evaluation-workspace .wb-field { margin-bottom: 13px; }
-.export-form { margin: 18px 0; padding-top: 14px; border-top: 1px solid var(--border-color); }
-.export-form .btn { width: 100%; margin-top: 12px; color: #245ab6; background: #eff5ff; border-color: #cfdef5; }
-.export-form .check-field { font-size: 12px; }
-.export-scope { margin-top: 12px; padding: 10px; background: #ecf6f5; border-radius: 8px; font-size: 12px; color: #235f59; line-height: 1.65; }
-.export-audit { padding: 12px 2px; border-bottom: 1px solid var(--border-color); font-size: 12px; color: #435873; }
-.export-audit summary { cursor: pointer; }
-.export-audit p { margin: 10px 0 4px; }
-.export-audit code { display: block; padding: 8px; background: #f4f7fb; border-radius: 6px; }
-.study-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 24px; }
-.study-stats > div { padding: 14px; border: 1px solid #dae5f1; border-radius: 9px; color: #475e7b; background: #f7faff; font-size: 13px; }
-.study-stats > div:first-child { border-color: #cde7e0; background: #effaf6; color: #25695f; }
-.study-stats strong { display: block; font-size: 25px; margin: 5px 0; font-variant-numeric: tabular-nums; }
-.study-stats small { font-size: 12px; }
-.comparison-table { overflow: auto; border: 1px solid var(--border-color); border-radius: 8px; margin-bottom: 12px; max-height: 58dvh; }
-.comparison-table table { border-spacing: 0; width: 100%; text-align: left; font-size: 12px; color: #405570; font-variant-numeric: tabular-nums; }
-.comparison-table th, .comparison-table td { padding: 11px; white-space: nowrap; border-bottom: 1px solid #e9eef5; }
-.comparison-table th { position: sticky; top: 0; background: #f1f5fa; font-weight: 600; }
-.comparison-table td small { display: block; color: var(--text-muted); margin-top: 3px; font-size: 11px; }
-.comparison-table tr:hover { background: #f6f9ff; }
-.comparison-table tr:last-child td { border-bottom: 0; }
-@media(max-width: 520px) {
-  .study-stats { gap: 6px; }
-  .study-stats > div { font-size: 12px; padding: 9px 7px; }
-  .study-stats strong { font-size: 18px; }
-  .study-stats small { font-size: 11px; }
+.evaluation-workspace .column-header .btn {
+  padding: 5px 10px;
+  font-size: 12px;
 }
-@media(max-width: 350px) {
-  .study-stats > div { padding: 8px 4px; font-size: 11px; }
-  .study-stats strong { font-size: 16px; }
+
+.eval-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.evaluation-workspace h3 {
+  font-size: 14px;
+  margin: 0 0 12px;
+}
+
+.evaluation-workspace .wb-field {
+  margin-bottom: 13px;
+}
+
+.export-form {
+  margin: 18px 0;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-color);
+}
+
+.export-form .btn {
+  width: 100%;
+  margin-top: 12px;
+  color: var(--primary);
+  background: var(--primary-soft);
+  border-color: var(--primary-border);
+}
+
+.export-form .check-field {
+  font-size: 12px;
+}
+
+.export-scope {
+  margin-top: 12px;
+  padding: 10px;
+  background: var(--accent-teal-bg);
+  border: 1px solid var(--accent-teal-border);
+  border-radius: var(--radius-md);
+  font-size: 12px;
+  color: var(--accent-teal-text);
+  line-height: 1.65;
+}
+
+.export-audit {
+  padding: 12px 2px;
+  border-bottom: 1px solid var(--border-color);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.export-audit summary {
+  cursor: pointer;
+}
+
+.export-audit p {
+  margin: 10px 0 4px;
+}
+
+.export-audit code {
+  display: block;
+  padding: 8px;
+  background: var(--bg-subtle);
+  border-radius: 6px;
+}
+
+.study-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 22px;
+}
+
+.study-stats > div {
+  padding: 14px;
+  border: 1px solid var(--border-color);
+  border-radius: 9px;
+  color: var(--text-secondary);
+  background: var(--bg-elevated);
+  font-size: 13px;
+}
+
+.study-stats > div:first-child {
+  border-color: var(--accent-teal-border);
+  background: var(--accent-teal-bg);
+  color: var(--accent-teal-text);
+}
+
+.study-stats strong {
+  display: block;
+  font-size: 25px;
+  margin: 5px 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.study-stats small {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.table-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.table-section-head h3 {
+  margin: 0;
+}
+
+.comparison-table {
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-md);
+  margin-bottom: 12px;
+  max-height: 58dvh;
+}
+
+.comparison-table table {
+  border-spacing: 0;
+  width: 100%;
+  text-align: left;
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.comparison-table th,
+.comparison-table td {
+  padding: 10px 12px;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.comparison-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-subtle);
+  font-weight: 600;
+  color: var(--text-main);
+}
+
+.sort-header-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  padding: 4px 2px;
+  min-height: 24px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.sort-header-btn:hover {
+  color: var(--primary);
+}
+
+.sort-icon-idle {
+  opacity: 0.45;
+}
+
+.table-action-btn {
+  padding: 3px 8px;
+  font-size: 11px;
+  min-height: 26px;
+}
+
+.comparison-table td small {
+  display: block;
+  color: var(--text-muted);
+  margin-top: 3px;
+  font-size: 11px;
+}
+
+.comparison-table tr:hover {
+  background: var(--bg-hover);
+}
+
+.comparison-table tr:last-child td {
+  border-bottom: 0;
+}
+
+@media (max-width: 520px) {
+  .study-stats {
+    gap: 6px;
+  }
+  .study-stats > div {
+    font-size: 12px;
+    padding: 9px 7px;
+  }
+  .study-stats strong {
+    font-size: 18px;
+  }
+  .study-stats small {
+    font-size: 11px;
+  }
+}
+
+@media (max-width: 350px) {
+  .study-stats > div {
+    padding: 8px 4px;
+    font-size: 11px;
+  }
+  .study-stats strong {
+    font-size: 16px;
+  }
 }

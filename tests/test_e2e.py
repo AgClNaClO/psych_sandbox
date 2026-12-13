@@ -484,3 +484,46 @@ def test_valid_skill_transition():
     )
     updated = SkillEvolutionManager().transition(version, SkillStatus.REPLAYED)
     assert updated.status is SkillStatus.REPLAYED
+
+
+def test_report_html_escapes_objectives_and_renders_scale_scores(sample_case, tmp_path):
+    from psychsandbox.domain import (
+        RFTConfig, RolloutCandidateSummary, RolloutReward, RolloutSelection,
+        RunResult, ScaleScore, SessionEvaluationReport, SessionMemory, SessionRecord, UnlockedClientInfo,
+    )
+    from psychsandbox.visualization import generate_run_report
+
+    plan = sample_case.global_plan[0].model_copy(update={"objectives": ["A & B <test>", "第二目标;拆分"]})
+    score = ScaleScore(name="WAI", level="counselor", category="therapy_shared", direction="higher_better", score=8.5)
+    assessment = SessionEvaluationReport(
+        session_index=1, therapy="cbt",
+        counselor_shared=[score], counselor_overall=8.5, client_overall=7.0,
+    )
+    cand = RolloutCandidateSummary(
+        index=1, status="eligible", dialogue_hash="h1",
+        artifact_path="rollouts/c1.json",
+        reward=RolloutReward(total=8.5),
+        assessment=assessment,
+    )
+    sess = SessionRecord(
+        session_id="s1", session_index=1, plan=plan,
+        initial_state=sample_case.profile.initial_state,
+        final_state=sample_case.profile.initial_state,
+        messages=[], summary="总结", end_reason="max_turns",
+        rollout_selection=RolloutSelection(
+            batch_id="b1",
+            session_index=1,
+            config=RFTConfig(enabled=True, candidates=2),
+            winner_index=1,
+            candidates=[cand],
+        ),
+    )
+    result = RunResult(
+        run_id="run-html-test", case_id=sample_case.case_id, therapy="cbt", seed=1,
+        sessions=[sess],
+        final_memory=SessionMemory(case_id=sample_case.case_id, known_background=UnlockedClientInfo(client_id="c")),
+    )
+    out = generate_run_report(result, tmp_path / "report.html").read_text(encoding="utf-8")
+    assert "A &amp; B &lt;test&gt;" in out
+    assert "&amp;#59" not in out
+    assert "<b>WAI</b>：8.50" in out

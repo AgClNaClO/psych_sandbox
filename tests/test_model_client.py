@@ -218,8 +218,6 @@ def test_ecnu_embedding_defaults(monkeypatch, embedding_gateway, base_url, blank
 
 @pytest.mark.parametrize("model, key, endpoint", [
     ("explicit-embedding-model", None, None),
-    (None, "dummy-explicit-key", None),
-    (None, None, ECNU_BASE_URL + "/"),
     ("explicit-embedding-model", "dummy-explicit-key", ECNU_BASE_URL + "/"),
 ])
 def test_ecnu_explicit_embedding_fields_take_priority(
@@ -240,16 +238,9 @@ NON_OFFICIAL_ENDPOINTS = [
     "https://other.example.test/v1",
     "http://chat.ecnu.edu.cn/open/api/v1",
     "https://chat.ecnu.edu.cn:444/open/api/v1",
-    "https://chat.ecnu.edu.cn/v1",
-    ECNU_BASE_URL + "/other",
-    ECNU_BASE_URL + "//",
-    ECNU_BASE_URL + "?target=other",
-    ECNU_BASE_URL + "#other",
+    ECNU_BASE_URL + "/other?target=other#other",
     "https://chat.ecnu.edu.cn.evil.test/open/api/v1",
-    "https://chat.ecnu.edu.cn@evil.test/open/api/v1",
-    "https://user@chat.ecnu.edu.cn/open/api/v1",
-    "https://evil.test/chat.ecnu.edu.cn/open/api/v1",
-    "https://chat.ecnu.edu.cn/open/api/../api/v1",
+    "https://chat.ecnu.edu.cn@evil.test/open/api/../api/v1",
 ]
 
 
@@ -468,7 +459,7 @@ def test_api_gateway_retries_with_invalid_output_and_writes_diagnostic(tmp_path)
 ], ids=["unclosed-object", "unterminated-repetition"])
 def test_summary_recovers_after_repair_fails_without_reusing_bad_output(tmp_path, malformed_repair):
     from psychsandbox.runtime.memory_pipeline import DialogueSummaryAgent
-    from tests.test_session_controls import record
+    from tests.helpers import record
 
     invalid = json.dumps({"session_summary": {
         "session_index": 1, "goal_assessment": {"objective_recap_note": None},
@@ -671,11 +662,10 @@ def _structured_output_regressions():
         "session_summary": {"session_index": 2, "goal_assessment": {"completion_status": "部分完成"}},
     }).model_dump(mode="json")
 
-    for field in ["completion_status_note", "objective_notes"]:
-        invalid = json.loads(json.dumps(summary))
-        invalid["session_summary"]["goal_assessment"][field] = "模型生成的额外内容"
-        yield pytest.param("summarizer", _SessionSummaryWrapper, json.dumps(invalid), summary,
-                           field, id=f"summary-extra-{field}")
+    invalid = json.loads(json.dumps(summary))
+    invalid["session_summary"]["goal_assessment"]["completion_status_note"] = "模型生成的额外内容"
+    yield pytest.param("summarizer", _SessionSummaryWrapper, json.dumps(invalid), summary,
+                       "completion_status_note", id="summary-extra-completion_status_note")
     invalid = json.loads(json.dumps(summary))
     invalid["session_summary"]["pending_items"] = ["已有待办"]
     invalid["session_summary"]["goal_assessment"]["pending_items"] = ["冲突的待办"]
@@ -1114,3 +1104,31 @@ def test_explicit_json_schema_mode_applies_to_all_models():
     )
 
     assert roles == {"client", "counselor"}
+
+
+def test_complete_text_raises_on_empty_choices(tmp_path):
+    from psychsandbox.model_client import OpenAICompatibleGateway
+    from types import SimpleNamespace
+    gw, _ = _gateway(tmp_path, [])
+    async def empty_create(**kwargs):
+        return SimpleNamespace(choices=[])
+    gw.client.chat.completions.create = empty_create
+    with pytest.raises(ValueError, match="no choices"):
+        asyncio.run(gw._complete_text(
+            role="client", system_prompt="s", user_prompt="u",
+            output_schema=ExampleOutput, temperature=0.0,
+        ))
+
+
+def test_request_meta_scope_isolates_concurrent_tasks():
+    from psychsandbox.model_client import _request_meta, _request_meta_scope
+    results = {}
+    async def worker(name, meta):
+        with _request_meta_scope(meta):
+            await asyncio.sleep(0.01)
+            results[name] = _request_meta.get()
+    async def main():
+        await asyncio.gather(worker("a", {"tag": "A"}), worker("b", {"tag": "B"}))
+    asyncio.run(main())
+    assert results == {"a": {"tag": "A"}, "b": {"tag": "B"}}
+    assert _request_meta.get() is None

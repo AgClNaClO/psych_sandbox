@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { api } from '../services/api';
 import type { RunCleanupItem } from '../types';
+import './RunCleanup.css';
 
 interface RunCleanupProps {
   statusLabels: Record<string, string>;

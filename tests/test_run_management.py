@@ -258,12 +258,12 @@ def test_unknown_run_is_never_created(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("run_id", ["../assets", "run-*", "run-0123456789ab/../", "", "run-foo"])
-def test_invalid_ids_are_rejected_without_mutation(managed, run_id):
+def test_invalid_ids_are_rejected_without_mutation(managed):
     manager, _, _, _ = managed
     before = tree_bytes(manager.artifacts)
-    with pytest.raises(ValueError):
-        manager.delete(run_id)
+    for run_id in ("../assets", "run-*", "run-0123456789ab/../", "", "run-foo"):
+        with pytest.raises(ValueError):
+            manager.delete(run_id)
     assert tree_bytes(manager.artifacts) == before
 
 
@@ -603,3 +603,28 @@ async def test_new_run_checks_deletion_between_directory_creation_and_lock(
         assert sandbox.store.connection.execute("SELECT count(*) FROM experiment_runs").fetchone()[0] == 0
     finally:
         sandbox.store.close()
+
+
+def test_list_runs_tolerates_corrupt_metadata_and_cache_skips_blank_lines(tmp_path):
+    from psychsandbox.runtime.cache_metrics import cache_report
+    from psychsandbox.runtime.run_management import RunManager
+
+    base = tmp_path / "artifacts"
+    store = SQLiteStore(base / "db.sqlite3")
+    store.close()
+    bad_dir = base / "case__run-deadbeef1234"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "run.json").write_text("{corrupt-json", encoding="utf-8")
+    items = RunManager(base / "db.sqlite3", base).list_runs()
+    assert any(item["run_id"] == "run-deadbeef1234" and item["status"] == "corrupted" for item in items)
+
+    metrics = tmp_path / "metrics"
+    metrics.mkdir()
+    valid = json.dumps({
+        "kind": "request_metrics", "request_id": "r1", "role": "counselor",
+        "model": "m1", "output_schema": "S1", "prompt_tokens": 100, "cached_tokens": 80,
+    })
+    (metrics / "request_metrics.jsonl").write_text(f"\n   \n{valid}\n\n", encoding="utf-8")
+    rep = cache_report(metrics)
+    assert rep["invalid_records"] == 0
+    assert rep["overall"]["requests"] == 1

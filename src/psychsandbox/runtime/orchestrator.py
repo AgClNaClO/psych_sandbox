@@ -2,19 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import json
-import random
 import time
 import uuid
 import traceback
 from contextlib import ExitStack
 from collections.abc import Callable
-from typing import Awaitable
+from typing import Any, Awaitable
 from pathlib import Path
 
 from ..agents.client import ClientAgent
 from ..agents.counselor import CounselorAgent
 from ..artifacts import (
-    create_artifact_dir, find_run_dir, local_temp_dir,
+    atomic_write_text, create_artifact_dir, find_run_dir, local_temp_dir,
     single_simulation, write_json,
 )
 from ..concurrency import model_concurrency, run_pair
@@ -44,7 +43,7 @@ from ..domain import (
 from ..model_client import ModelGateway, create_gateway
 from ..prompts import PROMPT_TREE_VERSION
 from ..skills import SkillCatalog, SkillRegistry
-from ..therapies import normalize_therapy_id
+from ..therapies import normalize_therapy_id, therapy_code
 from .disclosure import DisclosureGate, create_activation_matcher
 from .progress import RunProgress, ScoringProgress, TurnProgress, format_duration as _format_duration
 from .run_management import available_run_dir
@@ -65,13 +64,7 @@ from .leakage import normalize_disclosure_text
 
 def _therapy_codes(therapy: str) -> list[str]:
     """Map sandbox therapy IDs to the PsychEval codes used by E.7/E.8/E.9."""
-    return [{
-        "behavioral": "bt",
-        "cbt": "cbt",
-        "humanistic_existential": "het",
-        "psychodynamic": "pdt",
-        "postmodern": "pmt",
-    }[normalize_therapy_id(therapy)]]
+    return [therapy_code(therapy)]
 
 
 class CounselingSandbox:
@@ -161,6 +154,191 @@ class CounselingSandbox:
                 after_session=after_session,
             )
 
+    def _validate_resume(
+        self,
+        *,
+        case_id: str,
+        selected_therapy: str,
+        resume_run_id: str,
+        seed: int | None,
+    ) -> tuple[dict[str, Any], int]:
+        """校验续跑条件并确保历史候选风险状态不会被绕过。"""
+        existing = self.store.load_run_metadata(resume_run_id)
+        if existing["status"] == "deleting":
+            raise ValueError("Run deletion has started; resume is blocked")
+        if existing["case_id"] != case_id or existing["therapy"] != selected_therapy:
+            raise ValueError(
+                "Resume run must use the original case and therapy: "
+                f"{existing['case_id']}/{existing['therapy']}"
+            )
+        if existing["status"] == "safety_hold":
+            raise ValueError("A safety_hold run cannot be resumed as ordinary counseling")
+        saved_dir = find_run_dir(self.config.trace_dir, resume_run_id)
+        if has_saved_rollout_risk(self.store, saved_dir, resume_run_id):
+            self.store.finish_run(resume_run_id, status="safety_hold")
+            saved_metadata = json.loads((saved_dir / "run.json").read_text(encoding="utf-8"))
+            saved_metadata["status"] = "safety_hold"
+            write_json(saved_dir / "run.json", saved_metadata)
+            raise ValueError("Saved candidate risk requires safety_hold; ordinary resume is blocked")
+        previous_rft = RFTConfig.model_validate(existing["config"].get("rft", {}))
+        if (previous_rft.enabled or self.config.rft.enabled) and previous_rft != self.config.rft:
+            raise ValueError("Resume must preserve the original RFT configuration; start a new run for comparisons")
+        old_scoring = existing["config"].get("logprob_scoring", {})
+        old_method = (
+            old_scoring.get("method", "instrument_logprob_v1")
+            if old_scoring.get("enabled", False)
+            else "discrete_items_v1"
+        )
+        new_method = self.config.logprob_scoring.method if self.config.logprob_scoring.enabled else "discrete_items_v1"
+        if (previous_rft.enabled or self.config.rft.enabled) and old_method != new_method:
+            raise ValueError("RFT scoring method differs from saved baseline; start a new run")
+        if seed is not None and seed != existing["seed"]:
+            raise ValueError("Resume must preserve the original seed")
+        return existing, existing["seed"]
+
+    async def _migrate_legacy_memory(
+        self,
+        case: CounselingCase,
+        memory: SessionMemory,
+        previous_sessions: list[SessionRecord],
+    ) -> None:
+        """兼容历史扁平记忆格式，重放抽取已获授权的来访者事实。"""
+        if not any("legacy unlocked_profile" in item for item in memory.migration_warnings):
+            return
+        legacy_facts = list(memory.known_background.facts)
+        memory.known_background = UnlockedClientInfo(client_id=case.profile.client_id)
+        codes = _therapy_codes(case.therapy)
+
+        async def extract_previous(previous):
+            return await self.memory_extractor.extract(
+                previous.messages, codes, previous.session_index,
+            )
+
+        # 仅合并步骤依赖前一轮结果；在合并当前轮时预取下一轮对话抽取。
+        if previous_sessions:
+            extracted = await extract_previous(previous_sessions[0])
+            for previous in previous_sessions[1:]:
+                memory.known_background, extracted = await run_pair(
+                    lambda: self.client_merger.merge(memory.known_background, extracted, codes),
+                    lambda: extract_previous(previous),
+                )
+            memory.known_background = await self.client_merger.merge(
+                memory.known_background, extracted, codes,
+            )
+        spoken = normalize_disclosure_text(" ".join(
+            message.content
+            for previous in previous_sessions
+            for message in previous.messages
+            if message.role == "client"
+        ))
+        evidenced = [
+            fact for fact in legacy_facts
+            if normalize_disclosure_text(fact.content) in spoken
+        ]
+        migrated, warnings = self.client_simulator.migrate_legacy_unlocked(
+            case.profile, evidenced
+        )
+        memory.known_background.facts = migrated
+        memory.migration_warnings.extend(warnings)
+
+    async def _finalize_session(
+        self,
+        *,
+        run_id: str,
+        case: CounselingCase,
+        case_id: str,
+        plan: SessionPlan,
+        memory: SessionMemory,
+        memory_before: SessionMemory,
+        session: SessionRecord,
+        sessions: list[SessionRecord],
+        seed: int,
+        notify: Callable[[str], None],
+        report_phase: Callable[[str, int], None],
+    ) -> SessionMemory:
+        """执行单轮提交后的安全门评估、记忆整合、咨询师自评与持久化。"""
+        session_index = session.session_index
+        if session.safety_verdict is None:
+            session.safety_verdict = self.safety_gate.evaluate(
+                session, case, memory_before
+            )
+        # 仅当选中对话胜出或完成时才进入 E.7/E.8/E.9；自评与下次规划必须看到整合后记忆。
+        report_phase("consolidating", session_index)
+        await self._consolidate_memory_pipeline(case, session, plan, memory)
+        consolidation_notes: list[str] = []
+        memory = self.consolidator.consolidate(
+            memory,
+            session,
+            next_index=session_index + 1,
+            warnings=consolidation_notes,
+        )
+        for note in consolidation_notes:
+            notify(f"记忆整合提示：{note}")
+        baseline_next = self._baseline_next_plan(case, session, session_index + 1)
+        session.counselor_review = await self.counselor.review_session(
+            session=session,
+            memory=memory,
+            baseline_next=baseline_next.model_copy(update={"stage": session.plan.stage}),
+        )
+        session.longitudinal_report = self.longitudinal.evaluate(session, sessions)
+        session.next_session_plan = self.plan_builder.build(
+            session.plan,
+            baseline_next,
+            session.longitudinal_report,
+            session.counselor_review,
+        )
+        rft_reward = selected_reward(session)
+        trajectory = Trajectory(
+            trajectory_id=f"traj-{uuid.uuid4().hex[:12]}",
+            run_id=run_id,
+            case_id=case_id,
+            session_index=session_index,
+            model_config_snapshot={
+                "provider": self.gateway.provider_name,
+                "seed": seed,
+                "temperature_client": self.config.temperature_client,
+                "temperature_control": self.config.temperature_control,
+                "temperature_supervisor": self.config.temperature_supervisor,
+                "scoring_method": self.config.logprob_scoring.method if self.config.logprob_scoring.enabled else "discrete_items_v1",
+                "temperature_client_planner": self.config.temperature_client_planner,
+                "client_policy": self.config.client_policy,
+                "client_ablation": {
+                    "use_memory": self.config.client_use_memory,
+                    "use_pipeline": self.config.client_use_pipeline,
+                    "use_trust_gating": self.config.client_use_trust_gating,
+                    "topic_matcher": self.config.client_topic_matcher,
+                },
+                "temperature_counselor": self.config.temperature_counselor,
+                "counselor_pipeline": "evidence_vector_retry_v3",
+                "prompt_tree_version": PROMPT_TREE_VERSION,
+                "skill_selection": self.config.skill_selection.model_dump(),
+                "memory_view": self.config.memory_view.model_dump(),
+                "rft": self.config.rft.model_dump(),
+                "logprob_scoring": self.config.logprob_scoring.model_dump(),
+                "generation_temperature_counselor": (
+                    self.config.rft.counselor_temperature if self.config.rft.enabled
+                    else self.config.temperature_counselor
+                ),
+                "models": getattr(self.gateway, "models", {}),
+                "client_pipeline": (
+                    CLIENT_PROMPT_VERSION
+                    if self.config.patientact_enabled
+                    else "direct_generation_v1"
+                ),
+                "trace_schema_version": 7,
+            },
+            memory_before=memory_before,
+            plan=plan,
+            session=session,
+            reward=rft_reward.total if rft_reward else 0.0,
+            safety_passed=bool(
+                session.safety_verdict and session.safety_verdict.passed
+            ),
+        )
+        self.store.save_session(run_id, session, memory, trajectory)
+        self._sync_jsonl(run_id)
+        return memory
+
     async def _run_case(
         self, case_id, therapy, session_count, seed, resume_run_id, progress_callback,
         turn_progress, resources: ExitStack,
@@ -178,85 +356,25 @@ class CounselingSandbox:
             raise ValueError(
                 f"Case {case_id} supports {case.therapy}, not {selected_therapy}"
             )
+        existing = None
         if resume_run_id:
-            existing = self.store.load_run_metadata(resume_run_id)
-            if existing["status"] == "deleting":
-                raise ValueError("Run deletion has started; resume is blocked")
-            if existing["case_id"] != case_id or existing["therapy"] != selected_therapy:
-                raise ValueError(
-                    "Resume run must use the original case and therapy: "
-                    f"{existing['case_id']}/{existing['therapy']}"
-                )
-            if existing["status"] == "safety_hold":
-                raise ValueError("A safety_hold run cannot be resumed as ordinary counseling")
-            saved_dir = find_run_dir(self.config.trace_dir, resume_run_id)
-            if has_saved_rollout_risk(self.store, saved_dir, resume_run_id):
-                self.store.finish_run(resume_run_id, status="safety_hold")
-                saved_metadata = json.loads((saved_dir / "run.json").read_text(encoding="utf-8"))
-                saved_metadata["status"] = "safety_hold"
-                write_json(saved_dir / "run.json", saved_metadata)
-                raise ValueError("Saved candidate risk requires safety_hold; ordinary resume is blocked")
-            previous_rft = RFTConfig.model_validate(existing["config"].get("rft", {}))
-            if (previous_rft.enabled or self.config.rft.enabled) and previous_rft != self.config.rft:
-                raise ValueError("Resume must preserve the original RFT configuration; start a new run for comparisons")
-            old_scoring = existing["config"].get("logprob_scoring", {})
-            old_method = old_scoring.get("method", "instrument_logprob_v1") if old_scoring.get("enabled", True) else "discrete_items_v1"
-            new_method = self.config.logprob_scoring.method if self.config.logprob_scoring.enabled else "discrete_items_v1"
-            if (previous_rft.enabled or self.config.rft.enabled) and old_method != new_method:
-                raise ValueError("RFT scoring method differs from saved baseline; start a new run")
-            if seed is not None and seed != existing["seed"]:
-                raise ValueError("Resume must preserve the original seed")
-            seed = existing["seed"]
+            existing, seed = self._validate_resume(
+                case_id=case_id,
+                selected_therapy=selected_therapy,
+                resume_run_id=resume_run_id,
+                seed=seed,
+            )
         seed = seed if seed is not None else self.config.seed
-        random.seed(seed)
         previous_sessions = self.store.load_sessions(resume_run_id) if resume_run_id else []
         memory = self.store.load_memory(resume_run_id) if resume_run_id else None
         if previous_sessions and memory is None:
             raise ValueError("Saved session is missing its committed memory")
         last_progress = previous_sessions[-1].longitudinal_report if previous_sessions else None
         closed_course = bool(last_progress and last_progress.stage_action == "close")
-        if closed_course and (after_session is None or existing["status"] == "completed"):
+        if closed_course and (after_session is None or (existing is not None and existing["status"] == "completed")):
             raise ValueError("The saved course is already closed")
         if memory is not None:
-            if any("legacy unlocked_profile" in item for item in memory.migration_warnings):
-                legacy_facts = list(memory.known_background.facts)
-                memory.known_background = UnlockedClientInfo(
-                    client_id=case.profile.client_id
-                )
-                codes = _therapy_codes(case.therapy)
-
-                async def extract_previous(previous):
-                    return await self.memory_extractor.extract(
-                        previous.messages, codes, previous.session_index,
-                    )
-
-                # Only merges depend on the preceding profile. Prefetch the
-                # next transcript while merging, keeping one result in flight.
-                if previous_sessions:
-                    extracted = await extract_previous(previous_sessions[0])
-                    for previous in previous_sessions[1:]:
-                        memory.known_background, extracted = await run_pair(
-                            lambda: self.client_merger.merge(memory.known_background, extracted, codes),
-                            lambda: extract_previous(previous),
-                        )
-                    memory.known_background = await self.client_merger.merge(
-                        memory.known_background, extracted, codes,
-                    )
-                spoken = normalize_disclosure_text(" ".join(
-                    message.content
-                    for previous in previous_sessions
-                    for message in previous.messages
-                    if message.role == "client"
-                ))
-                evidenced = [
-                    fact for fact in legacy_facts
-                    if normalize_disclosure_text(fact.content) in spoken
-                ]
-                migrated, warnings = self.client_simulator.migrate_legacy_unlocked(
-                    case.profile, evidenced
-                )
-                memory.known_background.facts = migrated
-                memory.migration_warnings.extend(warnings)
+            await self._migrate_legacy_memory(case, memory, previous_sessions)
         run_id = resume_run_id or run_id or f"run-{uuid.uuid4().hex[:12]}"
         self.run_dir = (
             find_run_dir(self.config.trace_dir, run_id)
@@ -338,6 +456,7 @@ class CounselingSandbox:
             pending.add(task)
             await asyncio.sleep(0)  # Publish the phase before the next planning event.
             if task.done():
+                pending.discard(task)
                 task.result()
 
         report_phase("preparing", len(sessions))
@@ -379,90 +498,19 @@ class CounselingSandbox:
                         session = await self._run_session(
                             case, plan, memory, initial_state, turn_progress=turn_progress
                         )
-                    if session.safety_verdict is None:
-                        session.safety_verdict = self.safety_gate.evaluate(
-                            session, case, memory_before
-                        )
-                    # Only the selected dialogue reaches E.7/E.8/E.9.  Review
-                    # and next-session planning must see the newly merged memory.
-                    report_phase("consolidating", session_index)
-                    await self._consolidate_memory_pipeline(
-                        case, session, plan, memory
-                    )
-                    consolidation_notes: list[str] = []
-                    memory = self.consolidator.consolidate(
-                        memory,
-                        session,
-                        next_index=session_index + 1,
-                        warnings=consolidation_notes,
-                    )
-                    for note in consolidation_notes:
-                        notify(f"记忆整合提示：{note}")
-                    baseline_next = self._baseline_next_plan(
-                        case, session, session_index + 1
-                    )
-                    session.counselor_review = await self.counselor.review_session(
-                        session=session,
-                        memory=memory,
-                        baseline_next=baseline_next.model_copy(update={"stage": session.plan.stage}),
-                    )
-                    session.longitudinal_report = self.longitudinal.evaluate(session, sessions)
-                    session.next_session_plan = self.plan_builder.build(
-                        session.plan,
-                        baseline_next,
-                        session.longitudinal_report,
-                        session.counselor_review,
-                    )
-                    rft_reward = selected_reward(session)
-                    trajectory = Trajectory(
-                        trajectory_id=f"traj-{uuid.uuid4().hex[:12]}",
+                    memory = await self._finalize_session(
                         run_id=run_id,
+                        case=case,
                         case_id=case_id,
-                        session_index=session_index,
-                        model_config_snapshot={
-                            "provider": self.gateway.provider_name,
-                            "seed": seed,
-                            "temperature_client": self.config.temperature_client,
-                            "temperature_control": self.config.temperature_control,
-                            "temperature_supervisor": self.config.temperature_supervisor,
-                            "scoring_method": self.config.logprob_scoring.method if self.config.logprob_scoring.enabled else "discrete_items_v1",
-                            "temperature_client_planner": self.config.temperature_client_planner,
-                            "client_policy": self.config.client_policy,
-                            "client_ablation": {
-                                "use_memory": self.config.client_use_memory,
-                                "use_pipeline": self.config.client_use_pipeline,
-                                "use_trust_gating": self.config.client_use_trust_gating,
-                                "topic_matcher": self.config.client_topic_matcher,
-                            },
-                            "temperature_counselor": self.config.temperature_counselor,
-                            "counselor_pipeline": "evidence_vector_retry_v3",
-                            "prompt_tree_version": PROMPT_TREE_VERSION,
-                            "skill_selection": self.config.skill_selection.model_dump(),
-                            "memory_view": self.config.memory_view.model_dump(),
-                            "rft": self.config.rft.model_dump(),
-                            "logprob_scoring": self.config.logprob_scoring.model_dump(),
-                            "generation_temperature_counselor": (
-                                self.config.rft.counselor_temperature if self.config.rft.enabled
-                                else self.config.temperature_counselor
-                            ),
-                            "models": getattr(self.gateway, "models", {}),
-                            "client_pipeline": (
-                                CLIENT_PROMPT_VERSION
-                                if self.config.patientact_enabled
-                                else "direct_generation_v1"
-                            ),
-                            "trace_schema_version": 7,
-                        },
-                        memory_before=memory_before,
                         plan=plan,
+                        memory=memory,
+                        memory_before=memory_before,
                         session=session,
-                        reward=rft_reward.total if rft_reward else 0.0,
-                        safety_passed=bool(
-                            session.safety_verdict and session.safety_verdict.passed
-                        ),
+                        sessions=sessions,
+                        seed=seed,
+                        notify=notify,
+                        report_phase=report_phase,
                     )
-                    self.store.save_session(run_id, session, memory, trajectory)
-                    self._sync_jsonl(run_id)
                     sessions.append(session)
                     report_phase("committed", session_index)
                     await process_committed_session(session)
@@ -470,6 +518,7 @@ class CounselingSandbox:
                     completed = session_index - start + 1
                     remaining = session_count - session_index
                     eta = (elapsed / completed) * remaining if remaining > 0 else 0.0
+                    rft_reward = selected_reward(session)
                     rft_label = f"RFT={rft_reward.total:.3f}；" if rft_reward else ""
                     notify(
                         f"Session {session_index}/{session_count} 完成；"
@@ -509,18 +558,16 @@ class CounselingSandbox:
                         holistic_report = await self.holistic_supervisor.evaluate(result, case)
                     except Exception as exc:
                         notify(f"整体督导评估失败：{type(exc).__name__}:{exc}")
-                if pending:
-                    await asyncio.gather(*pending)
                 if holistic_report is not None:
                     try:
                         self.store.save_holistic_report(run_id, holistic_report)
                     except Exception as exc:
                         notify(f"整体督导报告保存失败：{type(exc).__name__}:{exc}")
+                if pending:
+                    await asyncio.gather(*pending)
                 result.holistic_report = holistic_report
                 self.store.finish_run(run_id, status=status)
-                (self.run_dir / "result.json").write_text(
-                    result.model_dump_json(indent=2), encoding="utf-8"
-                )
+                atomic_write_text(self.run_dir / "result.json", result.model_dump_json(indent=2))
                 metadata.update(status=status, completed_sessions=len(sessions))
                 write_json(metadata_path, metadata)
                 report_phase("finished", len(sessions))
@@ -847,8 +894,5 @@ class CounselingSandbox:
     def _sync_jsonl(self, run_id: str) -> None:
         """SQLite is authoritative if interruption happened between commit and export."""
         path = self.run_dir / "trajectory.jsonl"
-        temporary = self.run_dir / "tmp" / f"t-{uuid.uuid4().hex[:12]}.jsonl"
-        with temporary.open("w", encoding="utf-8") as handle:
-            for row in self.store.trajectory_rows(run_id):
-                handle.write(row + "\n")
-        temporary.replace(path)
+        content = "".join(row + "\n" for row in self.store.trajectory_rows(run_id))
+        atomic_write_text(path, content)

@@ -98,7 +98,7 @@ async def probe_instrument_rating(
         record["supported"] = True
         record["accepted"] = True
         record["items"] = score.item_logprobs
-        record["mass"] = min(item["mass"] for item in score.item_logprobs.values())
+        record["mass"] = min((item["mass"] for item in score.item_logprobs.values()), default=None)
         record["rating"] = {"value": score.score, "scale": [0, 10]}
     return record
 

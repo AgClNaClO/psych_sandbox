@@ -45,11 +45,14 @@ def validated_review(review: CounselorSessionReview, session: SessionRecord) -> 
     return review
 
 
-def stage_is_ready(session: SessionRecord) -> bool:
-    review = session.counselor_review
-    if review is None or not review.stage_ready or not session.plan.objectives:
+def stage_is_ready(session: SessionRecord, *, review: CounselorSessionReview | None = None) -> bool:
+    if review is None:
+        raw_review = session.counselor_review
+        if raw_review is None or not raw_review.stage_ready or not session.plan.objectives:
+            return False
+        review = validated_review(raw_review, session)
+    elif not review.stage_ready or not session.plan.objectives:
         return False
-    review = validated_review(review, session)
     by_objective = {item.objective: item for item in review.objective_assessments}
     if not any(item.status == "completed"
                and item.priority != "optional"
@@ -73,9 +76,11 @@ def stage_is_ready(session: SessionRecord) -> bool:
 
 
 def trajectory_can_close(session: SessionRecord) -> bool:
-    if not stage_is_ready(session) or session.counselor_review is None:
+    if session.counselor_review is None or not session.counselor_review.stage_ready or not session.plan.objectives:
         return False
     review = validated_review(session.counselor_review, session)
+    if not stage_is_ready(session, review=review):
+        return False
     return (review.goals_achieved
             and all(getattr(review.termination, field)
                     for field in ("mutual_agreement", "relapse_plan", "support_plan")))

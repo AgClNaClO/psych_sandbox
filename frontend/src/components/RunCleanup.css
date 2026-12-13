@@ -1,0 +1,65 @@
+.history-cleanup {
+  padding: 3px 6px;
+  font-size: 12px;
+  gap: 4px;
+}
+
+.run-cleanup-dialog {
+  width: min(440px, calc(100vw - 24px));
+  padding: 20px 22px;
+  overflow-wrap: anywhere;
+}
+
+.run-cleanup-dialog h2 {
+  margin: 0 0 14px;
+  font-size: 17px;
+  color: var(--text-main);
+}
+
+.run-cleanup-dialog label {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.run-cleanup-dialog select {
+  width: 100%;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background: var(--bg-card);
+  color: var(--text-main);
+}
+
+.run-cleanup-dialog p {
+  margin: 10px 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.run-cleanup-list {
+  max-height: 180px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.run-cleanup-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 0;
+  font-size: 12px;
+}
+
+.run-cleanup-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}

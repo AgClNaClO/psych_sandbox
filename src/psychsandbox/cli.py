@@ -281,6 +281,21 @@ class _ProgressRenderer:
 
 
 
+def _move_dir(src: Path, dst: Path) -> None:
+    """原子移动目录；在跨磁盘卷时自动回退 shutil.move，并处理 Windows 瞬时占用。"""
+    for attempt in range(5):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in {5, 32, 33} or attempt == 4:
+                raise
+            time.sleep(0.05 * (2 ** attempt))
+        except OSError:
+            shutil.move(str(src), str(dst))
+            return
+
+
 class _ConversionProgressRenderer:
     """Keep JSON stdout clean; render live bars or bounded plain-text log lines."""
 
@@ -291,7 +306,6 @@ class _ConversionProgressRenderer:
         self.tty = self._display.tty
         self._buckets = {}
         self._printed = 0.0
-        self._width = 0
 
     def __call__(self, event: ConversionProgress) -> None:
         if not self.enabled:
@@ -364,6 +378,9 @@ async def _simulate(args: argparse.Namespace) -> int:
             except asyncio.CancelledError:
                 pass
         renderer.finish()
+        aclose = getattr(getattr(sandbox, "gateway", None), "aclose", None)
+        if callable(aclose):
+            await aclose()
         sandbox.store.close()
     visualization = None
     if not args.no_visualization:
@@ -418,7 +435,8 @@ def _evaluate(root: Path, run_id: str, full: bool) -> int:
 
 
 def _visualize(root: Path, run_id: str, output: Path | None) -> int:
-    with available_run_dir(runtime_root(root), run_id) as run_dir:
+    trace_dir = default_config(root).trace_dir or runtime_root(root)
+    with available_run_dir(trace_dir, run_id) as run_dir:
         with closing(_open_store(root)) as store:
             result = store.load_run(run_id)
         destination = output or Path("report.html")
@@ -483,7 +501,12 @@ def _runs(args: argparse.Namespace, root: Path) -> int:
     if database_path is None or trace_dir is None:
         raise RuntimeError("运行时路径未解析")
     try:
-        manager = RunManager(database_path, trace_dir, workbench_database=root / get_db_path())
+        wb_db = (
+            runtime_root(root) / "workbench.sqlite3"
+            if not os.environ.get("PSYCHSANDBOX_WORKBENCH_DB") and os.environ.get("PSYCHSANDBOX_RUNTIME_DIR")
+            else root / get_db_path()
+        )
+        manager = RunManager(database_path, trace_dir, workbench_database=wb_db)
         if args.runs_command == "list":
             print(json.dumps(manager.list_runs(), ensure_ascii=False, indent=2))
             return 0
@@ -502,7 +525,7 @@ def _runs(args: argparse.Namespace, root: Path) -> int:
 
 
 def _open_store(root: Path) -> SQLiteStore:
-    path = runtime_root(root) / "psychsandbox.sqlite3"
+    path = default_config(root).database_path or (runtime_root(root) / "psychsandbox.sqlite3")
     if not path.is_file():
         raise FileNotFoundError(f"找不到运行数据库：{path}")
     return SQLiteStore(path)
@@ -592,10 +615,15 @@ async def _convert_data(args: argparse.Namespace, root: Path) -> dict:
                     cache_dir=root / "data" / "processed" / ".psycheval-profile-cache" / therapy,
                 )
 
-            if concurrency == 1:
-                manifests = [await convert(therapy) for therapy in therapies]
-            else:
-                manifests = await gather_and_drain(convert(therapy) for therapy in therapies)
+            try:
+                if concurrency == 1:
+                    manifests = [await convert(therapy) for therapy in therapies]
+                else:
+                    manifests = await gather_and_drain(convert(therapy) for therapy in therapies)
+            finally:
+                aclose = getattr(gateway, "aclose", None)
+                if callable(aclose):
+                    await aclose()
             started = time.monotonic()
             progress(ConversionProgress("all", "merge", 0, 1))
             combined = merge_therapy_conversions(staging_root, manifests)
@@ -613,13 +641,13 @@ async def _convert_data(args: argparse.Namespace, root: Path) -> dict:
                 raise ValueError("Processed backup must stay inside this conversion's artifact directory")
             try:
                 if output_root.exists():
-                    output_root.replace(backup)
+                    _move_dir(output_root, backup)
                     metadata["previous_processed_backup"] = str(backup)
                     write_json(run_dir / "run.json", metadata)
-                staging_root.replace(output_root)
+                _move_dir(staging_root, output_root)
             except BaseException:
                 if backup.exists() and not output_root.exists():
-                    backup.replace(output_root)
+                    _move_dir(backup, output_root)
                     metadata["previous_processed_restored"] = True
                 raise
             progress(ConversionProgress("all", "publish", 1, 1))
@@ -672,6 +700,7 @@ async def _probe(args: argparse.Namespace, root: Path) -> int:
         "dialogue_source": dialogue_source,
     }
     record: dict = {}
+    gateway = None
     try:
         gateway = create_gateway(
             diagnostic_dir=run_dir / "diagnostics", required_roles={"supervisor"}
@@ -693,6 +722,10 @@ async def _probe(args: argparse.Namespace, root: Path) -> int:
         metadata["status"] = "failed"
         raise
     finally:
+        if gateway is not None:
+            aclose = getattr(gateway, "aclose", None)
+            if callable(aclose):
+                await aclose()
         write_json(run_dir / "run.json", metadata)
         if record:
             write_probe_record(run_dir, record)
@@ -713,10 +746,14 @@ async def _probe(args: argparse.Namespace, root: Path) -> int:
 
 
 def main() -> int:
-    # Auto-load .env from project root so MODEL_API_KEY etc. are available
-    load_dotenv(Path(__file__).resolve().parents[2] / ".env")
     args = build_parser().parse_args()
     root = args.root.resolve()
+    target_env = root / ".env"
+    if target_env.is_file():
+        load_dotenv(target_env)
+    source_env = Path(__file__).resolve().parents[2] / ".env"
+    if source_env.is_file() and source_env.resolve() != target_env:
+        load_dotenv(source_env)
     if args.command == "runs":
         return _runs(args, root)
     if args.command == "data":

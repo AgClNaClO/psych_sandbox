@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import json
 import sqlite3
 from typing import Any, AsyncGenerator
@@ -67,6 +68,15 @@ class EventHub:
                 return append_event(cur, stream, event_type, payload, schema_version)
         finally:
             conn.close()
+
+    def latest_seq(self, stream: str) -> int:
+        """查询指定事件流当前的最大序号，无事件时返回 0。"""
+        with closing(get_connection(self.db_path)) as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM events WHERE stream = ?",
+                (stream,),
+            ).fetchone()
+            return int(row[0]) if row else 0
 
     def get_events(
         self, stream: str, after_seq: int = 0, limit: int = 200

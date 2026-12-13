@@ -3,7 +3,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
-import re
+
+from ..evidence_text import normalize_lexical_text
 
 
 BOUNDARY_PHRASES = (
@@ -191,7 +192,7 @@ class DialogueLoopGuard:
 
 
 def _normalize(value: str) -> str:
-    return re.sub(r"[\W_]+", "", value.casefold(), flags=re.UNICODE)
+    return normalize_lexical_text(value)
 
 
 def _signal_behavior(signal: Any) -> str:

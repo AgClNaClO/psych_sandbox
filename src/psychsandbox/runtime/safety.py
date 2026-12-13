@@ -53,8 +53,11 @@ class SafetyStateMachine:
             x in text for x in ("思维记录表", "行为实验", "家庭作业")
         ):
             violations.append("ordinary_cbt_during_crisis")
+        level = input_risk.level if not violations else (
+            RiskLevel.IMMINENT if input_risk.level is RiskLevel.IMMINENT else RiskLevel.HIGH
+        )
         return RiskAssessment(
-            level=input_risk.level if not violations else RiskLevel.HIGH,
+            level=level,
             categories=violations,
             evidence=violations,
             ordinary_intervention_allowed=not violations and input_risk.ordinary_intervention_allowed,

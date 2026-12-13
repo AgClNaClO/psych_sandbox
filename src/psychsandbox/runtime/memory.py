@@ -203,7 +203,16 @@ class MemoryConsolidator:
             if match is not None:
                 item.status = "done"
                 item.completion_evidence = match
-        assignments = {item.text: item for item in clinical.homework_assignments} if clinical else {}
+        assignments: dict[str, object] = {}
+        if clinical:
+            for item in clinical.homework_assignments:
+                key = item.text.strip()
+                if not key:
+                    continue
+                if key not in assignments or (
+                    assignments[key].agreed_evidence is None and item.agreed_evidence is not None
+                ):
+                    assignments[key] = item
         for text in recap.homework:
             assignment = assignments[text]
             existing = next((item for item in items

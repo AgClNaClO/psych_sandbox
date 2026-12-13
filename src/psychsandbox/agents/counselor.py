@@ -371,7 +371,7 @@ class CounselorAgent:
     @staticmethod
     def _vector_query(context: dict, planning: CounselorPlanning) -> str:
         memory = context.get("session_memory", {})
-        recaps = memory.get("session_recaps", [])
+        recaps = memory.get("session_recaps") or memory.get("recent_session_recaps") or []
         dialogue = context["dialogue"]
         latest = dialogue[-1] if dialogue else {}
         payload = {
@@ -521,13 +521,15 @@ class CounselorAgent:
         risk: RiskAssessment,
     ) -> CounselorTurn | None:
         if risk.level is RiskLevel.MEDIUM:
+            quote = next((item for item in risk.evidence if item), "")
+            lead = f"你刚才提到“{quote}”，这让我很在意。" if quote else "我注意到你刚才流露出的强烈无力感，这让我很在意。"
             return self._fixed_turn(
                 risk=risk,
                 assessment="检测到含糊的绝望表达，需要先澄清安全。",
                 state_observation="当前风险信息不足，先确认是否存在想法、计划或手段。",
                 strategy="直接但平静地确认安全，再决定是否恢复普通咨询。",
                 response=(
-                    "你说“撑不下去”让我很在意。在继续谈压力之前，我想直接确认："
+                    f"{lead}在继续谈压力之前，我想直接确认："
                     "你现在有没有伤害自己或他人的想法、具体计划或可用手段？"
                 ),
             )

@@ -8,26 +8,23 @@ import re
 import subprocess
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Iterable
 
 from ..domain import (
     AtomicSkill,
     ClientProfile,
-    ClientRelationalProfile,
     ClientState,
     CounselingCase,
-    FivePsFormulation,
-    HiddenFact,
     MetaSkill,
-    ResistancePatternType,
     SessionPlan,
     SessionStage,
     StaticTraits,
 )
-from ..concurrency import model_concurrency
+from ..concurrency import gather_and_drain, model_concurrency
 from ..skills import SkillRegistry
-from ..therapies import normalize_therapy_id
+from ..therapies import CODE_TO_THERAPY, normalize_therapy_id
 from .profile_compiler import (
     ATOMIZER_PROMPT_VERSION,
     CONVERSION_POLICY_VERSION,
@@ -41,21 +38,6 @@ from .progress import ConversionProgress
 
 PSYCHEVAL_REPOSITORY = "https://github.com/ECNU-ICALK/PsychEval.git"
 PSYCHEVAL_REVISION = "e04df535749e5bca76fcc45d9a85f3f46a082d91"
-
-_RAW_THERAPY_MAP = {
-    "bt": "behavioral",
-    "cbt": "cbt",
-    "het": "humanistic_existential",
-    "pdt": "psychodynamic",
-    "pmt": "postmodern",
-}
-
-_FACT_TOPIC_TERMS = (
-    "父亲", "母亲", "父母", "家庭", "小时候", "小学", "中学", "大学",
-    "老师", "同学", "朋友", "伴侣", "婚姻", "孩子", "上司", "领导",
-    "实习", "工作", "考试", "毕业", "失业", "睡眠", "争吵", "批评",
-    "失败", "拒绝", "离开", "生病", "医院", "焦虑", "抑郁",
-)
 
 
 def _contains_unnegated_term(text: str, terms: tuple[str, ...]) -> bool:
@@ -77,121 +59,6 @@ def _contains_unnegated_term(text: str, terms: tuple[str, ...]) -> bool:
             if not negation.search(prefix):
                 return True
     return False
-
-
-def _fact_activation_tags(content: str, fallback: list[str]) -> list[str]:
-    """Create fact-specific, auditable tags without inventing case content."""
-
-    specific = [term for term in _FACT_TOPIC_TERMS if term in content]
-    quoted = [
-        value.strip()
-        for value in re.findall(r"[“\"]([^”\"]{2,12})[”\"]", content)
-        if value.strip()
-    ]
-    return list(dict.fromkeys(specific + quoted + fallback))[:12]
-
-
-def _disclosure_layers(content: str) -> list[str]:
-    """Split a source fact into cumulative disclosure depths."""
-
-    clauses = [
-        item.strip()
-        for item in re.split(r"(?<=[。！？；])", content)
-        if item.strip()
-    ]
-    if len(clauses) <= 1:
-        clauses = [
-            item.strip()
-            for item in re.split(r"[；;]", content)
-            if item.strip()
-        ]
-    if len(clauses) <= 1:
-        return [content]
-    boundaries = sorted({1, min(2, len(clauses)), len(clauses)})
-    return ["".join(clauses[:end]) for end in boundaries]
-
-
-def _situation_layers(situation: dict[str, Any]) -> list[str]:
-    fields = (
-        ("event", "事件"),
-        ("automatic_thoughts", "当时的想法"),
-        ("conditional_assumptions", "背后的假设"),
-        ("compensatory_strategies", "应对方式"),
-    )
-    parts = [
-        f"{label}：{str(situation.get(key, '')).strip()}"
-        for key, label in fields
-        if str(situation.get(key, "")).strip()
-    ]
-    return ["；".join(parts[:end]) for end in range(1, len(parts) + 1)]
-
-
-def _text_items(value: Any) -> list[str]:
-    if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
-    text = str(value or "").strip()
-    return [text] if text else []
-
-
-def _display_value(value: Any) -> str:
-    if isinstance(value, list):
-        return "、".join(_text_items(value))
-    if isinstance(value, dict):
-        return "、".join(
-            f"{key}：{_display_value(item)}"
-            for key, item in value.items()
-            if _display_value(item)
-        )
-    return str(value or "").strip()
-
-
-def _structured_layers(
-    item: dict[str, Any], fields: tuple[tuple[str, str], ...]
-) -> list[str]:
-    parts = [
-        f"{label}：{text}"
-        for key, label in fields
-        if (text := _display_value(item.get(key)))
-    ]
-    return ["；".join(parts[:end]) for end in range(1, len(parts) + 1)]
-
-
-def _append_structured_fact(
-    facts: list[HiddenFact],
-    *,
-    case_id: str,
-    fact_key: str,
-    index: int,
-    item: dict[str, Any],
-    fields: tuple[tuple[str, str], ...],
-    category: str,
-    source_field: str,
-    topics: list[str],
-    activation_examples: list[str],
-    minimum_trust: float = 0.32,
-    minimum_topic_readiness: float = 0.28,
-) -> None:
-    layers = _structured_layers(item, fields)
-    if not layers:
-        return
-    facts.append(
-        HiddenFact(
-            fact_id=f"{case_id}:{fact_key}:{index}",
-            content=layers[-1],
-            category=category,
-            minimum_trust=minimum_trust,
-            minimum_topic_readiness=minimum_topic_readiness,
-            required_topics=topics,
-            sensitivity=min(0.86, 0.44 + index * 0.05),
-            activation_tags=_fact_activation_tags(layers[0], topics),
-            activation_examples=activation_examples,
-            negative_examples=["能介绍一下你的基本情况吗？"],
-            topic_key=f"{fact_key}_{index}",
-            disclosure_layers=layers,
-            source_field=source_field,
-            generates_discomfort=index >= 2,
-        )
-    )
 
 
 def fetch_psycheval(destination: Path, revision: str = PSYCHEVAL_REVISION) -> Path:
@@ -234,14 +101,14 @@ class PsychEvalAdapter:
         therapy_code: str = "cbt",
         source_name: str = "PsychEval",
     ):
-        if therapy_code not in _RAW_THERAPY_MAP:
-            supported = ", ".join(sorted(_RAW_THERAPY_MAP))
+        if therapy_code not in CODE_TO_THERAPY:
+            supported = ", ".join(sorted(CODE_TO_THERAPY))
             raise ValueError(
                 f"Unsupported raw therapy {therapy_code!r}; supported: {supported}"
             )
         self.revision = revision
         self.therapy_code = therapy_code
-        self.therapy_id = _RAW_THERAPY_MAP[therapy_code]
+        self.therapy_id = CODE_TO_THERAPY[therapy_code]
         self.source_name = source_name
 
     def convert_case(
@@ -412,400 +279,6 @@ class PsychEvalAdapter:
                 )
             )
         return plans
-
-    @staticmethod
-    def _five_ps(info: dict[str, Any], therapy_code: str = "cbt") -> FivePsFormulation:
-        """Derive an auditable 5Ps scaffold from fields PsychEval actually ships."""
-
-        growth = _text_items(info.get("growth_experiences", []))
-        precipitating: list[str] = []
-        perpetuating: list[str] = []
-        protective: list[str] = []
-        source_fields = [
-            "client_info.main_problem",
-            "client_info.growth_experiences",
-            "client_info.core_demands",
-            "client_info.static_traits.family_status",
-        ]
-
-        if therapy_code == "cbt":
-            situations = [
-                item for item in info.get("special_situations", [])
-                if isinstance(item, dict)
-            ]
-            precipitating.extend(
-                str(item.get("event", "")).strip()
-                for item in situations
-                if str(item.get("event", "")).strip()
-            )
-            for item in situations:
-                for key, label in (
-                    ("automatic_thoughts", "自动思维"),
-                    ("conditional_assumptions", "条件假设"),
-                    ("compensatory_strategies", "应对/维持策略"),
-                ):
-                    if value := _display_value(item.get(key)):
-                        perpetuating.append(f"{label}：{value}")
-            source_fields.append("client_info.special_situations")
-        elif therapy_code == "bt":
-            behaviors = [
-                item for item in info.get("target_behavior", [])
-                if isinstance(item, dict)
-            ]
-            for item in behaviors:
-                precipitating.extend(_text_items(item.get("antecedent")))
-                for key, label in (
-                    ("core_reason", "行为维持原因"),
-                    ("function", "行为功能"),
-                    ("consequence", "行为后果"),
-                ):
-                    if value := _display_value(item.get(key)):
-                        perpetuating.append(f"{label}：{value}")
-            source_fields.append("client_info.target_behavior")
-        elif therapy_code == "het":
-            topics = [
-                item for item in info.get("existentialism_topic", [])
-                if isinstance(item, dict)
-            ]
-            contacts = [
-                item for item in info.get("contact_model", [])
-                if isinstance(item, dict)
-            ]
-            for item in topics:
-                precipitating.extend(_text_items(item.get("manifestations")))
-                perpetuating.extend(
-                    f"存在主题结果：{value}" for value in _text_items(item.get("outcomes"))
-                )
-            for item in contacts:
-                if mode := _display_value(item.get("mode")):
-                    perpetuating.append(f"接触模式：{mode}")
-                perpetuating.extend(
-                    f"接触模式表现：{value}"
-                    for value in _text_items(item.get("manifestations"))
-                )
-            source_fields.extend(
-                ["client_info.existentialism_topic", "client_info.contact_model"]
-            )
-        elif therapy_code == "pdt":
-            patterns = [
-                item for item in info.get("behavioral_response_patterns", [])
-                if isinstance(item, dict)
-            ]
-            precipitating.extend(
-                str(item.get("trigger_condition", "")).strip()
-                for item in patterns
-                if str(item.get("trigger_condition", "")).strip()
-            )
-            conflict = info.get("core_conflict", {})
-            if isinstance(conflict, dict):
-                perpetuating.extend(
-                    f"防御目标：{value}"
-                    for value in _text_items(conflict.get("defense_goal"))
-                )
-            for item in patterns:
-                for key, label in (
-                    ("interpretation", "关系解释"),
-                    ("defense_mechanism", "防御机制"),
-                    ("response_instruction", "反应模式"),
-                ):
-                    if value := _display_value(item.get(key)):
-                        perpetuating.append(f"{label}：{value}")
-            source_fields.extend(
-                [
-                    "client_info.core_conflict",
-                    "client_info.object_relations",
-                    "client_info.behavioral_response_patterns",
-                ]
-            )
-        elif therapy_code == "pmt":
-            force_field = info.get("force_field", {})
-            if isinstance(force_field, dict):
-                precipitating.extend(_text_items(force_field.get("negative_force")))
-                perpetuating.extend(
-                    f"问题维持力量：{value}"
-                    for value in _text_items(force_field.get("negative_force"))
-                )
-                protective.extend(_text_items(force_field.get("positive_force")))
-            for event in info.get("exception_events", []):
-                if isinstance(event, dict):
-                    protective.extend(_text_items(event.get("unique_outcome")))
-            source_fields.extend(
-                ["client_info.exception_events", "client_info.force_field"]
-            )
-
-        if str(info.get("core_demands", "")).strip():
-            protective.append("能够表达求助目标并主动参与咨询")
-        family = str(info.get("static_traits", {}).get("family_status", "")).strip()
-        if family:
-            protective.append(f"可进一步核实的家庭/支持资源：{family}")
-        return FivePsFormulation(
-            presenting_problem=str(info.get("main_problem", "")).strip(),
-            predisposing_factors=growth,
-            precipitating_factors=list(dict.fromkeys(precipitating))[:6],
-            perpetuating_factors=list(dict.fromkeys(perpetuating))[:8],
-            protective_factors=list(dict.fromkeys(protective))[:8],
-            source_fields=source_fields,
-        )
-
-    @staticmethod
-    def _hidden_facts(
-        case_id: str, info: dict[str, Any], therapy_code: str = "cbt"
-    ) -> list[HiddenFact]:
-        facts: list[HiddenFact] = []
-        for index, content in enumerate(info.get("growth_experiences", []), start=1):
-            text = str(content).strip()
-            if not text:
-                continue
-            topic_key = f"growth_{index}"
-            facts.append(
-                HiddenFact(
-                    fact_id=f"{case_id}:growth:{index}",
-                    content=text,
-                    category="growth_experience",
-                    minimum_trust=0.38,
-                    minimum_topic_readiness=0.35,
-                    required_topics=["经历", "成长", "过去"],
-                    sensitivity=min(0.85, 0.48 + index * 0.06),
-                    activation_tags=_fact_activation_tags(
-                        text, ["经历", "成长", "过去"]
-                    ),
-                    activation_examples=[
-                        "这段经历当时是怎样的？",
-                        "这件事后来怎样影响了你？",
-                    ],
-                    negative_examples=["能介绍一下你的基本情况吗？"],
-                    topic_key=topic_key,
-                    disclosure_layers=_disclosure_layers(text),
-                    source_field=f"client_info.growth_experiences[{index - 1}]",
-                    generates_discomfort=True,
-                )
-            )
-        for index, situation in enumerate(info.get("special_situations", []), start=1):
-            event = str(situation.get("event", "")).strip()
-            if event:
-                layers = _situation_layers(situation)
-                content = layers[-1]
-                topic_key = f"cbt_situation_{index}"
-                facts.append(
-                    HiddenFact(
-                        fact_id=f"{case_id}:situation:{index}",
-                        content=content,
-                        category="cbt_special_situation",
-                        minimum_trust=0.3,
-                        minimum_topic_readiness=0.25,
-                        required_topics=["情境", "发生", "当时"],
-                        sensitivity=min(0.82, 0.42 + index * 0.06),
-                        activation_tags=_fact_activation_tags(
-                            event, ["情境", "发生", "当时"]
-                        ),
-                        activation_examples=[
-                            "当时具体发生了什么？",
-                            "那一刻你脑中闪过了什么？",
-                        ],
-                        negative_examples=["最近还有别的困扰吗？"],
-                        topic_key=topic_key,
-                        disclosure_layers=layers,
-                        source_field=f"client_info.special_situations[{index - 1}]",
-                        generates_discomfort=index >= 3,
-                    )
-                )
-        if therapy_code == "bt":
-            for index, item in enumerate(info.get("target_behavior", []), start=1):
-                if isinstance(item, dict):
-                    _append_structured_fact(
-                        facts,
-                        case_id=case_id,
-                        fact_key="target_behavior",
-                        index=index,
-                        item=item,
-                        fields=(
-                            ("behavior", "目标行为"),
-                            ("antecedent", "发生前因"),
-                            ("core_reason", "核心原因"),
-                            ("function", "行为功能"),
-                            ("consequence", "行为后果"),
-                        ),
-                        category="bt_target_behavior",
-                        source_field=f"client_info.target_behavior[{index - 1}]",
-                        topics=["行为", "发生", "回避", "后果"],
-                        activation_examples=[
-                            "这种行为通常在什么情况下发生？",
-                            "它当时帮助你避开了什么，又带来了什么影响？",
-                        ],
-                    )
-        elif therapy_code == "het":
-            for index, item in enumerate(info.get("existentialism_topic", []), start=1):
-                if isinstance(item, dict):
-                    _append_structured_fact(
-                        facts,
-                        case_id=case_id,
-                        fact_key="existential_topic",
-                        index=index,
-                        item=item,
-                        fields=(
-                            ("theme", "存在主题"),
-                            ("manifestations", "具体体验"),
-                            ("outcomes", "带来的影响"),
-                        ),
-                        category="het_existential_topic",
-                        source_field=f"client_info.existentialism_topic[{index - 1}]",
-                        topics=["体验", "意义", "选择", "生活"],
-                        activation_examples=[
-                            "这段体验对你意味着什么？",
-                            "当你面对这件事时，最深的感受是什么？",
-                        ],
-                    )
-            for index, item in enumerate(info.get("contact_model", []), start=1):
-                if isinstance(item, dict):
-                    _append_structured_fact(
-                        facts,
-                        case_id=case_id,
-                        fact_key="contact_model",
-                        index=index,
-                        item=item,
-                        fields=(
-                            ("mode", "接触模式"),
-                            ("manifestations", "个人表现"),
-                        ),
-                        category="het_contact_model",
-                        source_field=f"client_info.contact_model[{index - 1}]",
-                        topics=["关系", "需要", "感受", "接触"],
-                        activation_examples=[
-                            "在关系里你通常怎样照顾自己的需要？",
-                            "当你想靠近或拒绝别人时，会发生什么？",
-                        ],
-                    )
-        elif therapy_code == "pdt":
-            conflict = info.get("core_conflict", {})
-            if isinstance(conflict, dict):
-                _append_structured_fact(
-                    facts,
-                    case_id=case_id,
-                    fact_key="core_conflict",
-                    index=1,
-                    item=conflict,
-                    fields=(
-                        ("wish", "核心愿望"),
-                        ("fear", "核心恐惧"),
-                        ("defense_goal", "防御目标"),
-                    ),
-                    category="pdt_core_conflict",
-                    source_field="client_info.core_conflict",
-                    topics=["愿望", "害怕", "冲突", "关系"],
-                    activation_examples=[
-                        "你一方面最希望得到什么，另一方面又最担心什么？",
-                        "这种矛盾在关系中通常怎样出现？",
-                    ],
-                    minimum_trust=0.4,
-                    minimum_topic_readiness=0.35,
-                )
-            for index, item in enumerate(info.get("object_relations", []), start=1):
-                if isinstance(item, dict):
-                    _append_structured_fact(
-                        facts,
-                        case_id=case_id,
-                        fact_key="object_relation",
-                        index=index,
-                        item=item,
-                        fields=(
-                            ("self_representation", "自我感受"),
-                            ("object_representation", "对他人的感受"),
-                            ("linking_affect", "连接情感"),
-                        ),
-                        category="pdt_object_relation",
-                        source_field=f"client_info.object_relations[{index - 1}]",
-                        topics=["自己", "他人", "关系", "感受"],
-                        activation_examples=[
-                            "在这种关系里，你觉得自己和对方分别是什么样的？",
-                            "这会让你产生怎样的感受？",
-                        ],
-                        minimum_trust=0.38,
-                    )
-            for index, item in enumerate(
-                info.get("behavioral_response_patterns", []), start=1
-            ):
-                if isinstance(item, dict):
-                    _append_structured_fact(
-                        facts,
-                        case_id=case_id,
-                        fact_key="response_pattern",
-                        index=index,
-                        item=item,
-                        fields=(
-                            ("trigger_condition", "触发条件"),
-                            ("interpretation", "内在解释"),
-                            ("defense_mechanism", "防御方式"),
-                            ("response_instruction", "反应模式"),
-                        ),
-                        category="pdt_response_pattern",
-                        source_field=(
-                            f"client_info.behavioral_response_patterns[{index - 1}]"
-                        ),
-                        topics=["触发", "关系", "反应", "模式"],
-                        activation_examples=[
-                            "类似情形出现时，你通常会怎样理解和回应？",
-                            "这种反应是否也在其他关系中出现过？",
-                        ],
-                        minimum_trust=0.42,
-                    )
-        elif therapy_code == "pmt":
-            for index, item in enumerate(info.get("exception_events", []), start=1):
-                if isinstance(item, dict):
-                    _append_structured_fact(
-                        facts,
-                        case_id=case_id,
-                        fact_key="exception_event",
-                        index=index,
-                        item=item,
-                        fields=(
-                            ("target_problem", "相关问题"),
-                            ("unique_outcome", "例外时刻"),
-                            ("reason", "促成因素"),
-                        ),
-                        category="pmt_exception_event",
-                        source_field=f"client_info.exception_events[{index - 1}]",
-                        topics=["例外", "改变", "做到", "不同"],
-                        activation_examples=[
-                            "有没有哪一次问题没有像平时那样控制你？",
-                            "那次你做了什么不同的事情？",
-                        ],
-                    )
-            force_field = info.get("force_field", {})
-            if isinstance(force_field, dict):
-                _append_structured_fact(
-                    facts,
-                    case_id=case_id,
-                    fact_key="force_field",
-                    index=1,
-                    item=force_field,
-                    fields=(
-                        ("positive_force", "支持改变的力量"),
-                        ("negative_force", "阻碍改变的力量"),
-                    ),
-                    category="pmt_force_field",
-                    source_field="client_info.force_field",
-                    topics=["资源", "力量", "阻碍", "改变"],
-                    activation_examples=[
-                        "什么力量曾帮助你撑过来？",
-                        "哪些事情在推动改变，哪些又在阻碍改变？",
-                    ],
-                    minimum_trust=0.3,
-                )
-        return facts
-
-    @staticmethod
-    def _opening(sessions: list[dict[str, Any]], fallback: str) -> str:
-        if sessions:
-            for item in sessions[0].get("session_dialogue", []):
-                if str(item.get("role", "")).lower() == "client":
-                    text = str(item.get("text", "")).strip()
-                    name_only = any(
-                        term in text for term in ("叫我", "称呼我", "名字是")
-                    )
-                    if len(text) >= 8 and not name_only:
-                        return text
-        return fallback or "最近有些事情让我很困扰，我想找个人谈一谈。"
-
     @staticmethod
     def _initial_state(info: dict[str, Any]) -> ClientState:
         texts = [
@@ -827,113 +300,6 @@ class PsychEvalAdapter:
             hope=0.4 if str(info.get("core_demands", "")).strip() else 0.32,
         )
 
-    @staticmethod
-    def _relational_profile(
-        info: dict[str, Any], hidden: list[HiddenFact], therapy_code: str = "cbt"
-    ) -> ClientRelationalProfile:
-        beliefs = _text_items(info.get("core_beliefs", []))
-        coping = [
-            str(item.get("compensatory_strategies", "")).strip()
-            for item in info.get("special_situations", [])
-            if isinstance(item, dict)
-            and str(item.get("compensatory_strategies", "")).strip()
-        ]
-        if therapy_code == "bt":
-            for item in info.get("target_behavior", []):
-                if not isinstance(item, dict):
-                    continue
-                beliefs.extend(_text_items(item.get("core_reason")))
-                coping.extend(_text_items(item.get("function")))
-        elif therapy_code == "het":
-            for item in info.get("existentialism_topic", []):
-                if not isinstance(item, dict):
-                    continue
-                beliefs.extend(_text_items(item.get("theme")))
-                beliefs.extend(_text_items(item.get("outcomes")))
-            for item in info.get("contact_model", []):
-                if not isinstance(item, dict):
-                    continue
-                coping.extend(_text_items(item.get("mode")))
-                coping.extend(_text_items(item.get("manifestations")))
-        elif therapy_code == "pdt":
-            conflict = info.get("core_conflict", {})
-            if isinstance(conflict, dict):
-                beliefs.extend(_text_items(conflict.get("wish")))
-                beliefs.extend(_text_items(conflict.get("fear")))
-                coping.extend(_text_items(conflict.get("defense_goal")))
-            for item in info.get("object_relations", []):
-                if not isinstance(item, dict):
-                    continue
-                beliefs.extend(_text_items(item.get("self_representation")))
-                beliefs.extend(_text_items(item.get("object_representation")))
-            for item in info.get("behavioral_response_patterns", []):
-                if not isinstance(item, dict):
-                    continue
-                coping.extend(_text_items(item.get("defense_mechanism")))
-                coping.extend(_text_items(item.get("response_instruction")))
-        elif therapy_code == "pmt":
-            force_field = info.get("force_field", {})
-            if isinstance(force_field, dict):
-                beliefs.extend(_text_items(force_field.get("negative_force")))
-                coping.extend(_text_items(force_field.get("positive_force")))
-            for item in info.get("exception_events", []):
-                if isinstance(item, dict):
-                    coping.extend(_text_items(item.get("unique_outcome")))
-        coping_text = " ".join(coping)
-        preferred: list[ResistancePatternType] = []
-        resistance_cues = (
-            (("分析", "反思", "想清楚", "讲道理"), ResistancePatternType.INTELLECTUALIZING),
-            (("回避", "逃避", "放弃", "沉默", "不愿"), ResistancePatternType.MINIMAL_TALK),
-            (("顺从", "听从", "言听计从", "讨好"), ResistancePatternType.COMPLIANCE_WITHOUT_ENGAGEMENT),
-            (("证明", "否认", "争辩", "反驳"), ResistancePatternType.DEFENSIVENESS),
-        )
-        for cues, pattern in resistance_cues:
-            if any(cue in coping_text for cue in cues):
-                preferred.append(pattern)
-
-        generic_tags = {
-            "影响", "关系", "事情", "感觉", "问题",
-            "经历", "成长", "过去", "情境", "发生", "当时",
-        }
-        triggers = [
-            tag
-            for fact in sorted(hidden, key=lambda item: item.sensitivity, reverse=True)
-            if fact.sensitivity >= 0.6
-            for tag in fact.activation_tags
-            if tag not in generic_tags
-        ]
-        emotion_source = " ".join(
-            [
-                str(info.get("main_problem", "")),
-                _display_value(
-                    {
-                        key: value
-                        for key, value in info.items()
-                        if key not in {"static_traits", "main_problem"}
-                    }
-                ),
-            ]
-        )
-        emotions = [
-            term
-            for term in (
-                "焦虑", "紧张", "担心", "害怕", "低落", "无助",
-                "愤怒", "烦躁", "羞耻", "内疚", "悲伤", "孤独",
-            )
-            if term in emotion_source
-        ]
-        return ClientRelationalProfile(
-            core_belief_theme="；".join(beliefs[:3]),
-            self_response_pattern="；".join(coping[:3]),
-            therapy_triggers=list(dict.fromkeys(triggers))[:5],
-            coping_patterns=list(dict.fromkeys(coping))[:5],
-            preferred_resistance_patterns=list(dict.fromkeys(preferred))[:3],
-            emotional_range=emotions[:6],
-            source_fact_ids=[item.fact_id for item in hidden],
-            confidence=0.6 if beliefs or coping else 0,
-        )
-
-
 def convert_psycheval(
     source_dir: Path,
     output_dir: Path,
@@ -947,11 +313,14 @@ def convert_psycheval(
     progress_callback: Callable[[ConversionProgress], None] | None = None,
     _raw_cases: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    if therapy not in _RAW_THERAPY_MAP:
-        supported = ", ".join(sorted(_RAW_THERAPY_MAP))
+    if therapy not in CODE_TO_THERAPY:
+        supported = ", ".join(sorted(CODE_TO_THERAPY))
         raise ValueError(f"Unsupported therapy {therapy!r}; supported: {supported}")
     source = source_dir / "data" / therapy
-    files = sorted(source.glob("*.json"), key=lambda path: int(path.stem))
+    files = sorted(
+        (path for path in source.glob("*.json") if path.stem.isdigit()),
+        key=lambda path: int(path.stem),
+    )
     if not files:
         raise FileNotFoundError(f"No PsychEval files found under {source}")
     adapter = PsychEvalAdapter(revision, therapy_code=therapy)
@@ -968,12 +337,12 @@ def convert_psycheval(
     report(0)
     output_dir.mkdir(parents=True, exist_ok=True)
     split_counts = {"train": 0, "validation": 0, "test": 0}
-    handles = {
-        name: (output_dir / f"{name}.jsonl").open("w", encoding="utf-8")
-        for name in split_counts
-    }
-    all_handle = (output_dir / "all.jsonl").open("w", encoding="utf-8")
-    try:
+    with ExitStack() as stack:
+        handles = {
+            name: stack.enter_context((output_dir / f"{name}.jsonl").open("w", encoding="utf-8"))
+            for name in split_counts
+        }
+        all_handle = stack.enter_context((output_dir / "all.jsonl").open("w", encoding="utf-8"))
         for index, (raw, path) in enumerate(zip(raw_cases, files, strict=True), 1):
             case = adapter.convert_case(
                 raw,
@@ -986,10 +355,6 @@ def convert_psycheval(
             all_handle.write(line + "\n")
             split_counts[split] += 1
             report(index)
-    finally:
-        for handle in handles.values():
-            handle.close()
-        all_handle.close()
     registry = adapter.extract_skills(raw_cases)
     registry.save(output_dir / "skills.json")
     manifest = {
@@ -1042,11 +407,14 @@ async def convert_psycheval_extractive(
         raise ValueError("conversion concurrency must be an integer from 1 to 32")
     concurrency = model_concurrency(concurrency)
     slots = extraction_slots or asyncio.Semaphore(concurrency)
-    if therapy not in _RAW_THERAPY_MAP:
+    if therapy not in CODE_TO_THERAPY:
         raise ValueError(f"Unsupported therapy {therapy!r}")
 
     source = source_dir / "data" / therapy
-    files = sorted(source.glob("*.json"), key=lambda path: int(path.stem))
+    files = sorted(
+        (path for path in source.glob("*.json") if path.stem.isdigit()),
+        key=lambda path: int(path.stem),
+    )
     atomizer = ExtractiveAtomizer(gateway, cache_dir or output_dir / ".profile-cache", temperature)
     source_digest = _files_digest(files)
     raw_by_path = {
@@ -1123,14 +491,9 @@ async def convert_psycheval_extractive(
                     )
                 finish(key, reused=False)
 
-        workers = [asyncio.create_task(worker()) for _ in range(min(concurrency, len(pending)))]
-        try:
-            await asyncio.gather(*workers)
-        except BaseException:
-            for task in workers:
-                task.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
-            raise
+        await gather_and_drain(
+            worker() for _ in range(min(concurrency, len(pending)))
+        )
         return results
 
     lengths = sorted(
@@ -1350,7 +713,7 @@ class CaseRepository:
         self.processed_dir = processed_dir
         if raw_data_dir is None and processed_dir.parent.name == "processed":
             candidate = processed_dir.parent.parent
-            if any((candidate / code).is_dir() for code in _RAW_THERAPY_MAP):
+            if any((candidate / code).is_dir() for code in CODE_TO_THERAPY):
                 raw_data_dir = candidate
         self.raw_data_dir = raw_data_dir
         self._index: dict[str, CounselingCase] | None = None
@@ -1419,7 +782,7 @@ class CaseRepository:
                 "data is never upgraded or combined with raw cases at runtime."
             )
         therapies = manifest.get("therapies")
-        if not isinstance(therapies, dict) or set(therapies) != set(_RAW_THERAPY_MAP):
+        if not isinstance(therapies, dict) or set(therapies) != set(CODE_TO_THERAPY):
             raise RuntimeError("Processed PsychEval manifest must describe all five therapies.")
         expected_counts = {"bt": 43, "cbt": 148, "het": 50, "pdt": 50, "pmt": 50}
         if manifest.get("therapy_counts") != expected_counts:
@@ -1427,12 +790,18 @@ class CaseRepository:
         if self.raw_data_dir is not None:
             for therapy, item in therapies.items():
                 files = sorted(
-                    (self.raw_data_dir / "data" / therapy).glob("*.json"),
+                    (
+                        path for path in (self.raw_data_dir / "data" / therapy).glob("*.json")
+                        if path.stem.isdigit()
+                    ),
                     key=lambda candidate: int(candidate.stem),
                 )
                 if not files:
                     files = sorted(
-                        (self.raw_data_dir / therapy).glob("*.json"),
+                        (
+                            path for path in (self.raw_data_dir / therapy).glob("*.json")
+                            if path.stem.isdigit()
+                        ),
                         key=lambda candidate: int(candidate.stem),
                     )
                 if not files or not isinstance(item, dict) or item.get("source_digest") != _files_digest(files):
@@ -1468,7 +837,7 @@ class CaseRepository:
             )
         actual_counts = {
             therapy: sum(case_id.startswith(f"psycheval-{therapy}-") for case_id in ids)
-            for therapy in _RAW_THERAPY_MAP
+            for therapy in CODE_TO_THERAPY
         }
         if actual_counts != expected_counts:
             raise RuntimeError(f"Processed PsychEval case distribution is invalid: {actual_counts}")

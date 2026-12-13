@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ValidationError
 
+from .artifacts import write_json
 from .domain import ClinicalSummary, CounselorActorOutput, ScaleItems
 from .prompt_payloads import compact_observation
 from .concurrency import gather_and_drain, model_concurrency
@@ -34,9 +35,7 @@ from .logprob import (
     DEFAULT_TEMPERATURE,
     DEFAULT_TOP_LOGPROBS,
     LogprobScoringUnsupported,
-    NumericRating,
     RatingBand,
-    rating_from_choice,
 )
 
 
@@ -109,6 +108,16 @@ def model_diagnostic_scope(directory: Path):
         _diagnostic_scope.reset(token)
 
 
+@contextmanager
+def _request_meta_scope(initial: dict | None = None):
+    """隔离单次模型调用的请求元数据上下文，防止跨调用残留。"""
+    token = _request_meta.set(initial)
+    try:
+        yield
+    finally:
+        _request_meta.reset(token)
+
+
 def _max_attempts_from_env() -> int:
     """Read the transient-retry budget of one transport call.
 
@@ -162,27 +171,6 @@ class ModelGateway(ABC):
 
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
         raise RuntimeError("This gateway does not support embeddings")
-
-    async def complete_numeric_rating(
-        self,
-        *,
-        role: str,
-        system_prompt: str,
-        user_prompt: str,
-        band: RatingBand,
-        temperature: float = DEFAULT_TEMPERATURE,
-        top_logprobs: int = DEFAULT_TOP_LOGPROBS,
-        max_tokens: int = DEFAULT_MAX_TOKENS,
-        mass_floor: float = DEFAULT_MASS_FLOOR,
-    ) -> NumericRating:
-        """Score one judge call from the model's numeric token probabilities.
-
-        Only :class:`OpenAICompatibleGateway` implements this. Test doubles and
-        other gateways inherit a loud failure instead of a fabricated score, so
-        enabling logprob scoring can never silently fall back to a discrete
-        number.
-        """
-        raise RuntimeError("This gateway does not support logprob scoring")
 
 
 class OpenAICompatibleGateway(ModelGateway):
@@ -239,6 +227,14 @@ class OpenAICompatibleGateway(ModelGateway):
         self.max_tokens = int(os.getenv("MODEL_MAX_TOKENS", "4096"))
         self.max_attempts = _max_attempts_from_env()
         self.diagnostic_dir = Path(diagnostic_dir) if diagnostic_dir else None
+
+    async def aclose(self) -> None:
+        """安全关闭底层异步 HTTP 客户端连接池。"""
+        close = getattr(self.client, "close", None)
+        if callable(close):
+            res = close()
+            if hasattr(res, "__await__"):
+                await res
 
     def _embedding_config(self) -> tuple[str, str, str]:
         chat_base_url = os.getenv("MODEL_BASE_URL", "").strip()
@@ -313,22 +309,20 @@ class OpenAICompatibleGateway(ModelGateway):
             http_client=instrumented_http_client(),
         ) as client:
             async def embed_batch(batch_index: int, batch: list[str]) -> list[list[float]]:
-                _request_meta.set(
-                    {
-                        "response_format": "embeddings",
-                        "model": model,
-                        "batch_index": batch_index,
-                        "batch_size": len(batch),
-                    }
-                )
-                result = await self._call_transport(
-                    role="embedding",
-                    output_schema_name="Embedding",
-                    model=model,
-                    call=lambda: client.embeddings.create(
-                        model=model, input=batch, encoding_format="float",
-                    ),
-                )
+                with _request_meta_scope({
+                    "response_format": "embeddings",
+                    "model": model,
+                    "batch_index": batch_index,
+                    "batch_size": len(batch),
+                }):
+                    result = await self._call_transport(
+                        role="embedding",
+                        output_schema_name="Embedding",
+                        model=model,
+                        call=lambda: client.embeddings.create(
+                            model=model, input=batch, encoding_format="float",
+                        ),
+                    )
                 rows = sorted(result.data, key=lambda row: row.index)
                 if [row.index for row in rows] != list(range(len(batch))):
                     raise ValueError("Embedding API returned missing or duplicate indices")
@@ -454,24 +448,17 @@ class OpenAICompatibleGateway(ModelGateway):
             output_schema_name=output_schema.__name__,
             call=lambda: self.client.chat.completions.create(**request),
         )
+        choices = getattr(result, "choices", None) or []
+        if not choices:
+            raise ValueError(f"{self.provider_name}/{role} returned no choices")
         usage = getattr(result, "usage", None)
         _request_meta.set({
             **(_request_meta.get() or {}),
-            **({"finish_reason": result.choices[0].finish_reason}
-               if hasattr(result.choices[0], "finish_reason") else {}),
+            **({"finish_reason": choices[0].finish_reason}
+               if hasattr(choices[0], "finish_reason") else {}),
             **({"usage": _usage_metrics(usage)} if usage is not None else {}),
         })
-        return result.choices[0].message.content or ""
-
-    async def _create_logprob_completion(
-        self, request: dict[str, Any], *, role: str,
-    ) -> Any:
-        """Retry only the transport call; a refused judgement is not retried."""
-        return await self._call_transport(
-            role=role,
-            output_schema_name="NumericRating",
-            call=lambda: self.client.chat.completions.create(**request),
-        )
+        return choices[0].message.content or ""
 
     async def complete_item_ratings(
         self, *, role: str, system_prompt: str, input_payload: dict[str, Any],
@@ -495,73 +482,25 @@ class OpenAICompatibleGateway(ModelGateway):
                 }, ensure_ascii=False)},
             ],
         }
-        _request_meta.set({"response_format": "none", "temperature": temperature,
-                           "top_logprobs": top_logprobs, "band": list(band),
-                           "scoring_method": SCORING_METHOD})
-        result = await self._call_transport(
-            role=role, output_schema_name="BatchItemRatings",
-            call=lambda: self.client.chat.completions.create(**request))
-        choices = getattr(result, "choices", None) or []
-        if not choices:
-            raise LogprobScoringUnsupported("batch item response returned no choices")
-        try:
-            return ratings_from_choice(choices[0], expected_ids=expected_ids,
-                                       band=band, mass_floor=mass_floor)
-        except LogprobScoringUnsupported as exc:
-            self._write_invalid_output(role=role, output_schema=ScaleItems,
-                                       attempt=1, error=str(exc),
-                                       text=json.dumps(getattr(exc, "records", {}), ensure_ascii=False))
-            raise
-
-    async def complete_numeric_rating(
-        self,
-        *,
-        role: str,
-        system_prompt: str,
-        user_prompt: str,
-        band: RatingBand,
-        temperature: float = DEFAULT_TEMPERATURE,
-        top_logprobs: int = DEFAULT_TOP_LOGPROBS,
-        max_tokens: int = DEFAULT_MAX_TOKENS,
-        mass_floor: float = DEFAULT_MASS_FLOOR,
-    ) -> NumericRating:
-        """Score one judgement from the numeric token distribution (paper Eq. 8).
-
-        The request deliberately sends no ``response_format``: JSON-schema
-        constrained decoding would restrict the distribution to the grammar, and
-        the paper's gate needs the judge's own probability over rating values.
-        Endpoints that ignore ``logprobs``/``top_logprobs`` raise
-        :class:`~psychsandbox.logprob.LogprobScoringUnsupported`, and a
-        judgement below ``mass_floor`` raises
-        :class:`~psychsandbox.logprob.LogprobRefusalError`; neither is replaced
-        by a score.
-        """
-        request: dict[str, Any] = {
-            "model": self.models[role],
-            "temperature": temperature,
-            "max_tokens": max_tokens,
-            "logprobs": True,
-            "top_logprobs": top_logprobs,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
-        _request_meta.set(
-            {
-                "response_format": "logprobs",
-                "temperature": temperature,
-                "top_logprobs": top_logprobs,
-                "band": list(band),
-            }
-        )
-        result = await self._create_logprob_completion(request, role=role)
-        choices = getattr(result, "choices", None) or []
-        if not choices:
-            raise LogprobScoringUnsupported(
-                f"{self.provider_name}/{role} returned no choices for logprob scoring"
-            )
-        return rating_from_choice(choices[0], band=band, mass_floor=mass_floor)
+        with _request_meta_scope({
+            "response_format": "none", "temperature": temperature,
+            "top_logprobs": top_logprobs, "band": list(band),
+            "scoring_method": SCORING_METHOD,
+        }):
+            result = await self._call_transport(
+                role=role, output_schema_name="BatchItemRatings",
+                call=lambda: self.client.chat.completions.create(**request))
+            choices = getattr(result, "choices", None) or []
+            if not choices:
+                raise LogprobScoringUnsupported("batch item response returned no choices")
+            try:
+                return ratings_from_choice(choices[0], expected_ids=expected_ids,
+                                           band=band, mass_floor=mass_floor)
+            except LogprobScoringUnsupported as exc:
+                self._write_invalid_output(role=role, output_schema=ScaleItems,
+                                           attempt=1, error=str(exc),
+                                           text=json.dumps(getattr(exc, "records", {}), ensure_ascii=False))
+                raise
 
     async def complete_structured(
         self,
@@ -600,75 +539,76 @@ class OpenAICompatibleGateway(ModelGateway):
         error = ""
         text = ""
         finish_reason = None
-        for attempt in range(STRUCTURED_OUTPUT_MAX_ATTEMPTS):
-            payload = dict(original_payload)
-            if error:
-                payload["validation_error"] = error
-                if attempt == 1 and finish_reason != "length" and len(text) <= 12000:
-                    payload["repair_instruction"] = (
-                        "上次输出未通过 JSON 解析或 schema 校验。请根据错误修复上次输出，"
-                        "保留符合 schema 的内容，修正语法、错误键名、缺失必需字段和多余字段；"
-                        "字段名和枚举值不得翻译。返回完整的 JSON 对象，不要只返回修改片段或解释。"
-                        "保持简洁，每项信息只写一次，禁止重复扩写或复制长段对话，预留空间闭合 JSON。"
-                    )
-                    payload["invalid_previous_output"] = text
-                else:
-                    # Never feed a truncated tail or a failed repair back into
-                    # the model: either can anchor it to malformed repetition.
-                    payload["repair_instruction"] = (
-                        "之前的输出未通过校验。请仅根据原始任务输入和 output_schema 重新生成，"
-                        "不要续写或模仿之前的错误输出。返回完整的 JSON 对象，不输出解释。"
-                        "严格遵守字段层级和类型，每项信息只写一次，文字简洁，预留空间闭合 JSON。"
-                    )
-            text = await self._complete_text(
-                role=role,
-                system_prompt=system_prompt,
-                user_prompt=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-                temperature=temperature,
-                output_schema=output_schema,
-            )
-            finish_reason = (_request_meta.get() or {}).get("finish_reason")
-            repairs = []
-            try:
-                if finish_reason == "length":
-                    raise ValueError("Model output reached its token limit (finish_reason=length)")
-                try:
-                    value = json.loads(_strip_fence(text))
-                except json.JSONDecodeError as exc:
-                    prefix = exc.doc[:exc.pos]
-                    malformed_tail = '","},"'
-                    if (output_schema.__name__ != "_SessionSummaryWrapper"
-                            or exc.msg != "Expecting ':' delimiter"
-                            or not prefix.endswith(malformed_tail)):
-                        raise
-                    value = json.loads(prefix.removesuffix(malformed_tail) + '"},"' + exc.doc[exc.pos:])
-                    repairs.append("removed stray comma and quote before object closure")
-
-                repairs.extend(_repair_summary_shape(output_schema, value))
-                try:
-                    result = output_schema.model_validate(value)
-                except ValidationError as exc:
-                    removed = _remove_empty_extra_fields(value, exc)
-                    if not removed:
-                        raise
-                    result = output_schema.model_validate(value)
-                    repairs.append(f"removed empty extra fields: {', '.join(removed)}")
-            except Exception as exc:
-                error = str(exc)
-                self._write_invalid_output(
+        with _request_meta_scope({}):
+            for attempt in range(STRUCTURED_OUTPUT_MAX_ATTEMPTS):
+                payload = dict(original_payload)
+                if error:
+                    payload["validation_error"] = error
+                    if attempt == 1 and finish_reason != "length" and len(text) <= 12000:
+                        payload["repair_instruction"] = (
+                            "上次输出未通过 JSON 解析或 schema 校验。请根据错误修复上次输出，"
+                            "保留符合 schema 的内容，修正语法、错误键名、缺失必需字段和多余字段；"
+                            "字段名和枚举值不得翻译。返回完整的 JSON 对象，不要只返回修改片段或解释。"
+                            "保持简洁，每项信息只写一次，禁止重复扩写或复制长段对话，预留空间闭合 JSON。"
+                        )
+                        payload["invalid_previous_output"] = text
+                    else:
+                        # Never feed a truncated tail or a failed repair back into
+                        # the model: either can anchor it to malformed repetition.
+                        payload["repair_instruction"] = (
+                            "之前的输出未通过校验。请仅根据原始任务输入和 output_schema 重新生成，"
+                            "不要续写或模仿之前的错误输出。返回完整的 JSON 对象，不输出解释。"
+                            "严格遵守字段层级和类型，每项信息只写一次，文字简洁，预留空间闭合 JSON。"
+                        )
+                text = await self._complete_text(
                     role=role,
+                    system_prompt=system_prompt,
+                    user_prompt=json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                    temperature=temperature,
                     output_schema=output_schema,
-                    attempt=attempt + 1,
-                    error=error,
-                    text=text,
                 )
-            else:
-                if repairs:
+                finish_reason = (_request_meta.get() or {}).get("finish_reason")
+                repairs = []
+                try:
+                    if finish_reason == "length":
+                        raise ValueError("Model output reached its token limit (finish_reason=length)")
+                    try:
+                        value = json.loads(_strip_fence(text))
+                    except json.JSONDecodeError as exc:
+                        prefix = exc.doc[:exc.pos]
+                        malformed_tail = '","},"'
+                        if (output_schema.__name__ != "_SessionSummaryWrapper"
+                                or exc.msg != "Expecting ':' delimiter"
+                                or not prefix.endswith(malformed_tail)):
+                            raise
+                        value = json.loads(prefix.removesuffix(malformed_tail) + '"},"' + exc.doc[exc.pos:])
+                        repairs.append("removed stray comma and quote before object closure")
+
+                    repairs.extend(_repair_summary_shape(output_schema, value))
+                    try:
+                        result = output_schema.model_validate(value)
+                    except ValidationError as exc:
+                        removed = _remove_empty_extra_fields(value, exc)
+                        if not removed:
+                            raise
+                        result = output_schema.model_validate(value)
+                        repairs.append(f"removed empty extra fields: {', '.join(removed)}")
+                except Exception as exc:
+                    error = str(exc)
                     self._write_invalid_output(
-                        role=role, output_schema=output_schema, attempt=attempt + 1,
-                        error="local_repair: " + "; ".join(repairs), text=text,
+                        role=role,
+                        output_schema=output_schema,
+                        attempt=attempt + 1,
+                        error=error,
+                        text=text,
                     )
-                return result
+                else:
+                    if repairs:
+                        self._write_invalid_output(
+                            role=role, output_schema=output_schema, attempt=attempt + 1,
+                            error="local_repair: " + "; ".join(repairs), text=text,
+                        )
+                    return result
         fallback = _lenient_parse(output_schema, text) if finish_reason != "length" else None
         if fallback is not None:
             self._write_invalid_output(
@@ -683,45 +623,40 @@ class OpenAICompatibleGateway(ModelGateway):
             f"{self.provider_name}/{role} failed {output_schema.__name__}: {error}"
         )
 
+    def _write_diagnostic(self, payload: dict[str, Any]) -> None:
+        """统一原子写模型诊断记录；写盘失败仅记录警告，绝不掩盖原始响应或异常。"""
+        diagnostic_dir = _diagnostic_scope.get() or self.diagnostic_dir
+        if diagnostic_dir is None:
+            return
+        timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
+        path = diagnostic_dir / f"{uuid.uuid4().hex[:12]}.json"
+        record = {
+            **payload,
+            "timestamp": timestamp,
+            "request": _request_meta.get() or {},
+        }
+        try:
+            write_json(path, record)
+        except OSError:
+            logging.getLogger(__name__).warning("Could not write model diagnostic record")
+
     def _write_api_failure(
         self, *, role: str, output_schema_name: str,
         attempt: int, error: BaseException, model: str | None = None,
     ) -> None:
-        """Archive one exhausted transport call (for example an HTTP 5xx).
-
-        Only request metadata is recorded: prompts and credentials never reach
-        disk. The record lands in the same per-candidate scope as the
-        validation diagnostics, so ``dNNN/`` shows which role, model and
-        endpoint error ended a candidate instead of only its exception text.
-        """
-        diagnostic_dir = _diagnostic_scope.get() or self.diagnostic_dir
-        if diagnostic_dir is None:
-            return
-        diagnostic_dir.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
-        path = diagnostic_dir / f"{uuid.uuid4().hex[:12]}.json"
-        meta = _request_meta.get() or {}
-        path.write_text(
-            json.dumps(
-                {
-                    "kind": "api_error",
-                    "timestamp": timestamp,
-                    "role": role,
-                    "model": model if model is not None else self.models.get(role, ""),
-                    "output_schema": output_schema_name,
-                    "attempt": attempt,
-                    "max_attempts": self.max_attempts,
-                    "error_type": type(error).__name__,
-                    "status_code": getattr(error, "status_code", None),
-                    "request_id": getattr(error, "request_id", None),
-                    "error": str(error)[:1200],
-                    "request": meta,
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
+        """Archive one exhausted transport call (for example an HTTP 5xx)."""
+        self._write_diagnostic({
+            "kind": "api_error",
+            "role": role,
+            "model": model if model is not None else self.models.get(role, ""),
+            "output_schema": output_schema_name,
+            "attempt": attempt,
+            "max_attempts": self.max_attempts,
+            "error_type": type(error).__name__,
+            "status_code": getattr(error, "status_code", None),
+            "request_id": getattr(error, "request_id", None),
+            "error": str(error)[:1200],
+        })
 
     def _write_invalid_output(
         self,
@@ -732,30 +667,14 @@ class OpenAICompatibleGateway(ModelGateway):
         error: str,
         text: str,
     ) -> None:
-        diagnostic_dir = _diagnostic_scope.get() or self.diagnostic_dir
-        if diagnostic_dir is None:
-            return
-        diagnostic_dir.mkdir(parents=True, exist_ok=True)
-        timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S.%fZ")
-        path = diagnostic_dir / f"{uuid.uuid4().hex[:12]}.json"
-        meta = _request_meta.get() or {}
-        path.write_text(
-            json.dumps(
-                {
-                    "kind": "invalid_output",
-                    "timestamp": timestamp,
-                    "role": role,
-                    "output_schema": output_schema.__name__,
-                    "attempt": attempt,
-                    "error": error,
-                    "raw_response": text,
-                    "request": meta,
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
+        self._write_diagnostic({
+            "kind": "invalid_output",
+            "role": role,
+            "output_schema": output_schema.__name__,
+            "attempt": attempt,
+            "error": error,
+            "raw_response": text,
+        })
 
 
 def create_gateway(
@@ -793,7 +712,7 @@ def _structured_output_roles(
         return set()
     if mode == "json_schema":
         return set(models)
-    if not base_url or "chat.ecnu.edu.cn" not in base_url.lower():
+    if not base_url or not _is_ecnu_endpoint(base_url):
         return set()
     return {
         role

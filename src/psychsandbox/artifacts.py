@@ -119,36 +119,49 @@ def runs_with_reports(base: Path, run_ids: list[str]) -> set[str]:
     return present
 
 
+def windows_long_path(path: Path) -> Path:
+    """在 Windows 上转换为扩展长度路径，避免嵌套目录超过 260 字符时操作失败。"""
+    if os.name != "nt":
+        return path
+    absolute = str(path.resolve())
+    if absolute.startswith("\\\\?\\"):
+        return Path(absolute)
+    return Path("\\\\?\\UNC\\" + absolute[2:] if absolute.startswith("\\\\") else "\\\\?\\" + absolute)
+
+
 def write_json(path: Path, value: dict) -> None:
     write_json_text(path, json.dumps(value, ensure_ascii=False, indent=2))
 
 
+def atomic_write_text(path: Path, text: str) -> None:
+    """原子写入 UTF-8 文本，支持 Windows 长路径、瞬时占用重试及失败清理临时文件。"""
+    import time
+
+    target = windows_long_path(Path(path))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".tmp-{uuid.uuid4().hex[:16]}")
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        for attempt in range(5):
+            try:
+                temporary.replace(target)
+                return
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in {5, 32, 33} or attempt == 4:
+                    raise
+                time.sleep(0.05 * (2 ** attempt))
+    except BaseException:
+        try:
+            if temporary.exists():
+                temporary.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def write_json_text(path: Path, serialized: str) -> None:
     """Atomically publish JSON already serialized for a database checkpoint."""
-    if os.name == "nt":
-        # MoveFileEx (used by Path.replace) can reject a long destination even
-        # when creating the shorter temporary file succeeded. Use Windows'
-        # extended path syntax for both sides of the atomic replacement.
-        absolute = str(path.resolve())
-        if not absolute.startswith("\\\\?\\"):
-            absolute = ("\\\\?\\UNC\\" + absolute[2:] if absolute.startswith("\\\\")
-                        else "\\\\?\\" + absolute)
-        path = Path(absolute)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Keep atomic-write names short enough for nested Windows run directories.
-    temporary = path.with_name(f".tmp-{uuid.uuid4().hex[:16]}")
-    temporary.write_text(serialized + "\n", encoding="utf-8")
-    # Windows readers/indexers may briefly deny replacement of an existing
-    # checkpoint. Preserve atomicity; never delete the destination first.
-    import time
-    for attempt in range(5):
-        try:
-            temporary.replace(path)
-            break
-        except PermissionError as exc:
-            if getattr(exc, 'winerror', None) not in {5, 32, 33} or attempt == 4:
-                raise
-            time.sleep(0.05 * (2 ** attempt))
+    atomic_write_text(path, serialized + "\n")
 
 
 @contextmanager

@@ -161,8 +161,8 @@ class JobManager:
                     return None
                 jid = row["job_id"]
                 now = datetime.now(timezone.utc)
-                now_str = now.isoformat()
-                expires_str = (now + timedelta(seconds=lease_seconds)).isoformat()
+                now_str = now.isoformat(timespec="microseconds")
+                expires_str = (now + timedelta(seconds=lease_seconds)).isoformat(timespec="microseconds")
 
                 cur.execute(
                     """UPDATE jobs
@@ -185,6 +185,7 @@ class JobManager:
 
     def bind_run(self, job_id: str, attempt: int, worker_id: str, run_id: str) -> bool:
         """Persist run identity before execution so retries resume the same trajectory."""
+        now = utc_now()
         conn = get_connection(self.db_path)
         try:
             with db_transaction(conn) as cur:
@@ -192,7 +193,7 @@ class JobManager:
                     """UPDATE jobs SET run_id = ?, updated_at = ?
                     WHERE job_id = ? AND attempt = ? AND lease_owner = ? AND status = 'running'
                       AND lease_expires_at > ? AND cancel_requested = 0""",
-                    (run_id, utc_now(), job_id, attempt, worker_id, utc_now()),
+                    (run_id, now, job_id, attempt, worker_id, now),
                 )
                 return cur.rowcount > 0
         finally:
@@ -206,8 +207,8 @@ class JobManager:
         try:
             with db_transaction(conn) as cur:
                 now = datetime.now(timezone.utc)
-                now_str = now.isoformat()
-                expires_str = (now + timedelta(seconds=lease_seconds)).isoformat()
+                now_str = now.isoformat(timespec="microseconds")
+                expires_str = (now + timedelta(seconds=lease_seconds)).isoformat(timespec="microseconds")
                 cur.execute(
                     """UPDATE jobs
                     SET lease_expires_at = ?,
@@ -238,12 +239,14 @@ class JobManager:
     ) -> bool:
         with closing(get_connection(self.db_path)) as conn, db_transaction(conn) as cur:
             now = utc_now()
+            # 仅当明确存在 cancel_requested=1 时才允许写入 cancelled，防止停机或心跳异常误标取消
             cur.execute(
                 """UPDATE jobs SET status=?, result_json=?, error=NULL, updated_at=?
                    WHERE job_id=? AND attempt=? AND lease_owner=? AND status='running'
-                     AND lease_expires_at > ? AND (cancel_requested=0 OR ?='cancelled')""",
+                     AND lease_expires_at > ?
+                     AND ((? != 'cancelled' AND cancel_requested=0) OR (? = 'cancelled' AND cancel_requested=1))""",
                 (status, json.dumps(result, ensure_ascii=False) if result is not None else None,
-                 now, job_id, attempt, worker_id, now, status),
+                 now, job_id, attempt, worker_id, now, status, status),
             )
             changed = cur.rowcount > 0
             if changed and status == "cancelled":
@@ -334,10 +337,12 @@ class JobManager:
         """A cancelled job must never run again after its worker disappears."""
         with closing(get_connection(self.db_path)) as conn, db_transaction(conn) as cur:
             now = utc_now()
-            expired_courses = cur.execute(
-                """SELECT job_id FROM jobs WHERE status='running' AND lease_expires_at <= ?
-                   AND course_id IS NOT NULL AND (cancel_requested OR attempt >= max_attempts)""", (now,),
+            expired_rows = cur.execute(
+                """SELECT job_id, run_id, course_id, cancel_requested, attempt, max_attempts
+                   FROM jobs WHERE status='running' AND lease_expires_at <= ?""", (now,),
             ).fetchall()
+            if not expired_rows:
+                return 0
             cur.execute(
                 """UPDATE jobs
                    SET status=CASE WHEN cancel_requested THEN 'cancelled'
@@ -349,8 +354,20 @@ class JobManager:
                 (now, now),
             )
             affected = cur.rowcount
-            for row in expired_courses:
-                _release_course_operation(cur, row["job_id"])
+            for row in expired_rows:
+                if row["course_id"] is not None and (row["cancel_requested"] or row["attempt"] >= row["max_attempts"]):
+                    _release_course_operation(cur, row["job_id"])
+                event_type = (
+                    "job_cancelled" if row["cancel_requested"]
+                    else "job_requeued" if row["attempt"] < row["max_attempts"]
+                    else "job_failed"
+                )
+                payload = {"job_id": row["job_id"]}
+                if row["run_id"]:
+                    payload["run_id"] = row["run_id"]
+                if event_type == "job_failed":
+                    payload["error"] = "Lease expired without heartbeat"
+                append_event(cur, f"job:{row['job_id']}", event_type, payload)
             return affected
 
     def get_job(self, job_id: str) -> JobResponse | None:

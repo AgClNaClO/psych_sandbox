@@ -15,13 +15,7 @@ from pathlib import Path
 from threading import Lock
 from typing import AsyncGenerator, Literal
 
-from dotenv import load_dotenv
-
-env_path = Path(__file__).resolve().parents[3] / ".env"
-if env_path.exists():
-    load_dotenv(env_path)
-
-from fastapi import FastAPI, HTTPException, Header, Query, Request, status
+from fastapi import FastAPI, HTTPException, Header, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -238,12 +232,12 @@ def create_app(
     def get_run_html_report(run_id: str):
         try:
             r_dir = find_run_dir(trace_directory, run_id)
-            html_file = r_dir / "report.html"
-            if not html_file.exists():
-                raise HTTPException(status_code=404, detail="HTML report not found")
-            return html_file.read_text(encoding="utf-8")
-        except Exception as exc:
-            raise HTTPException(status_code=404, detail=f"Failed to find run directory: {exc}")
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(status_code=404, detail=f"Failed to find run directory: {exc}") from exc
+        html_file = r_dir / "report.html"
+        if not html_file.is_file():
+            raise HTTPException(status_code=404, detail="HTML report not found")
+        return html_file.read_text(encoding="utf-8")
 
     @app.post("/api/jobs", response_model=JobResponse)
     def create_job(req: JobCreateRequest):
@@ -279,6 +273,7 @@ def create_app(
         if not ok:
             raise HTTPException(status_code=400, detail="Cannot request stop for this job (not running)")
         event_hub.emit(f"job:{job_id}", "stop_requested", {"job_id": job_id})
+        event_hub.emit("jobs", "stop_requested", {"job_id": job_id})
         return {"status": "stop_requested", "job_id": job_id}
 
     @app.post("/api/jobs/{job_id}/cancel")
@@ -287,6 +282,7 @@ def create_app(
         if not ok:
             raise HTTPException(status_code=400, detail="Cannot cancel this job")
         event_hub.emit(f"job:{job_id}", "cancel_requested", {"job_id": job_id})
+        event_hub.emit("jobs", "cancel_requested", {"job_id": job_id})
         return {"status": "cancelled_or_cancel_requested", "job_id": job_id}
 
     # ====================================================
@@ -336,35 +332,20 @@ def create_app(
         operation_id: str = Query(...),
         expected_version: int = Query(...),
     ):
-        try:
-            op = course_mgr.submit_opening(course_id, session_index, operation_id, expected_version)
-            return op
-        except VersionConflictError as exc:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
-        except OperationBusyError as exc:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
-        except SessionClosedError as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        return course_mgr.submit_opening(course_id, session_index, operation_id, expected_version)
 
     @app.post("/api/courses/{course_id}/sessions/{session_index}/messages")
     def send_user_message(course_id: str, session_index: int, req: SendMessageRequest):
-        try:
-            msg, op = course_mgr.submit_user_message(
-                course_id=course_id,
-                session_index=session_index,
-                message_id=req.message_id,
-                operation_id=req.operation_id,
-                expected_version=req.expected_version,
-                content=req.content,
-                source=req.source,
-            )
-            return {"message": msg, "operation": op}
-        except VersionConflictError as exc:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
-        except OperationBusyError as exc:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
-        except SessionClosedError as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+        msg, op = course_mgr.submit_user_message(
+            course_id=course_id,
+            session_index=session_index,
+            message_id=req.message_id,
+            operation_id=req.operation_id,
+            expected_version=req.expected_version,
+            content=req.content,
+            source=req.source,
+        )
+        return {"message": msg, "operation": op}
 
     @app.post("/api/courses/{course_id}/sessions/{session_index}/close", response_model=OperationResponse)
     def close_current_session(
@@ -373,11 +354,7 @@ def create_app(
         operation_id: str = Query(...),
         expected_version: int = Query(...),
     ):
-        try:
-            op = course_mgr.submit_close_session(course_id, session_index, operation_id, expected_version)
-            return op
-        except VersionConflictError as exc:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+        return course_mgr.submit_close_session(course_id, session_index, operation_id, expected_version)
 
     @app.post("/api/courses/{course_id}/sessions/{session_index}/reset-lock")
     def reset_session_lock(course_id: str, session_index: int):
@@ -394,7 +371,10 @@ def create_app(
 
     @app.get("/api/skills/releases", response_model=list[SkillReleaseResponse])
     def list_releases(therapy: str | None = None):
-        return evolution_lab.list_releases(therapy=therapy)
+        try:
+            return evolution_lab.list_releases(therapy=therapy)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/skills/releases/{release_id}", response_model=SkillReleaseResponse)
     def get_release(release_id: str):
@@ -412,7 +392,10 @@ def create_app(
 
     @app.get("/api/skills/proposals", response_model=list[SkillProposalResponse])
     def list_proposals(therapy: str | None = None):
-        return evolution_lab.list_proposals(therapy=therapy)
+        try:
+            return evolution_lab.list_proposals(therapy=therapy)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/skills/proposals", response_model=SkillProposalResponse)
     def submit_proposal(req: SkillProposalCreateRequest):
@@ -513,21 +496,31 @@ def create_app(
     @app.post("/api/exports/sft", response_model=ExportAuditResponse)
     def export_sft(req: ExportSFTRequest):
         target = create_artifact_dir(export_dir or trace_directory, "export-sft") / req.output_filename
-        return exporter.export_sft(
-            output_path=target,
-            run_ids=req.run_ids,
-            protocol_version=req.protocol_version,
-            include_interactive=req.include_interactive,
-        )
+        try:
+            return exporter.export_sft(
+                output_path=target,
+                run_ids=req.run_ids,
+                protocol_version=req.protocol_version,
+                include_interactive=req.include_interactive,
+            )
+        except BaseException:
+            if target.parent.is_dir() and not any(target.parent.iterdir()):
+                target.parent.rmdir()
+            raise
 
     @app.post("/api/exports/dpo", response_model=ExportAuditResponse)
     def export_dpo(req: ExportDPORequest):
         target = create_artifact_dir(export_dir or trace_directory, "export-dpo") / req.output_filename
-        return exporter.export_dpo(
-            output_path=target,
-            run_ids=req.run_ids,
-            protocol_version=req.protocol_version,
-        )
+        try:
+            return exporter.export_dpo(
+                output_path=target,
+                run_ids=req.run_ids,
+                protocol_version=req.protocol_version,
+            )
+        except BaseException:
+            if target.parent.is_dir() and not any(target.parent.iterdir()):
+                target.parent.rmdir()
+            raise
 
     @app.get("/api/exports/audits", response_model=list[ExportAuditResponse])
     def list_export_audits():
@@ -539,11 +532,13 @@ def create_app(
 
     @app.get("/api/events")
     async def sse_events(
+        request: Request,
         stream: str = Query("jobs"),
-        after_seq: int = Query(0, ge=0),
+        after_seq: int = Query(0, ge=-1),
         last_event_id: str | None = Header(None, alias="Last-Event-ID"),
     ):
-        start_seq = after_seq
+        # after_seq == -1 表示只从流当前最新事件末尾开始监听，避免刷新时全量重放历史事件
+        start_seq = event_hub.latest_seq(stream) if after_seq < 0 else after_seq
         if last_event_id and last_event_id.isdigit():
             start_seq = max(start_seq, int(last_event_id))
 
@@ -551,6 +546,8 @@ def create_app(
             # 立即发送握手事件，通知客户端 SSE 通道已连通
             yield "event: connected\ndata: {\"status\": \"connected\"}\n\n"
             async for ev in event_hub.subscribe(stream, after_seq=start_seq):
+                if await request.is_disconnected():
+                    break
                 if ev.type == "ping":
                     yield ": ping\n\nevent: ping\ndata: {}\n\n"
                     continue

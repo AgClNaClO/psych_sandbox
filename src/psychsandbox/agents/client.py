@@ -278,41 +278,6 @@ class ClientAgent:
             *(item.content for item in known_memories),
         ]
 
-    async def respond(
-        self,
-        *,
-        profile: ClientProfile,
-        state: ClientState,
-        plan,
-        counselor_message: str,
-        recent_messages: list[Message],
-        allowed_facts: list[DisclosureItem],
-        turn_index: int,
-    ) -> ClientGeneration:
-        """Compatibility entry point for callers that have not adopted two-stage planning."""
-        del plan
-        disclosure = DisclosureDecision(retrieved=allowed_facts)
-        signal = await self.plan_turn(
-            profile=profile,
-            state=state,
-            counselor_message=counselor_message,
-            recent_messages=recent_messages,
-            disclosure=disclosure,
-            recent_signals=[],
-            turn_index=turn_index,
-        )
-        generation, _ = await self.generate_utterance(
-            profile=profile,
-            state=state,
-            counselor_message=counselor_message,
-            recent_messages=recent_messages,
-            disclosure=disclosure,
-            signal=signal,
-            already_disclosed_ids=set(),
-            turn_index=turn_index,
-        )
-        return generation
-
     def _apply_pullback(
         self,
         signal: ClientTurnSignal,

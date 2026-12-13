@@ -5,6 +5,7 @@ from pathlib import Path
 
 from ..artifacts import latest_data_dir
 from ..domain import AtomicSkill, MetaSkill, SessionStage, SkillStatus
+from ..therapies import CODE_TO_THERAPY
 
 
 class SkillRegistry:
@@ -59,13 +60,7 @@ class SkillRegistry:
     ) -> "SkillRegistry":
         """Load the staged skill trees bundled under ``assets/skills/sect``."""
 
-        therapy_map = therapy_map or {
-            "bt": "behavioral",
-            "cbt": "cbt",
-            "het": "humanistic_existential",
-            "pdt": "psychodynamic",
-            "pmt": "postmodern",
-        }
+        therapy_map = therapy_map or dict(CODE_TO_THERAPY)
         stage_map = {
             "stage1": SessionStage.CONCEPTUALIZATION,
             "stage2": SessionStage.INTERVENTION,

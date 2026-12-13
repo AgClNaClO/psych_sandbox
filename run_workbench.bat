@@ -47,4 +47,4 @@ echo   Open in browser: http://127.0.0.1:8001
 echo   To stop all workbench processes: run stop_workbench.bat
 echo ====================================================================
 
-"%PY%" -m psychsandbox.workbench.server --host 127.0.0.1 --port 8001
+"%PY%" -B -m psychsandbox.workbench.server --host 127.0.0.1 --port 8001

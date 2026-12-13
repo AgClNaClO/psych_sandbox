@@ -21,6 +21,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .db import _retry_busy, open_readonly_sqlite
 from ..artifacts import create_artifact_dir, exclusive_run_dir, find_run_dir
 from ..concurrency import model_concurrency, run_pair
 from ..domain import AtomicSkill, SessionMemory, SessionPlan, SessionRecord, SessionStage, SkillStatus, utc_now
@@ -78,9 +79,7 @@ def digest(value: object) -> str:
 
 
 def readonly(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return open_readonly_sqlite(path)
 
 
 def source_sessions(path: Path) -> list[dict]:
@@ -150,6 +149,7 @@ class ExperimentStore:
         path = self.directory(experiment_id) / "experiment.sqlite3"
         # mode=rw prevents accidentally creating a replacement for a missing DB.
         with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=5)) as conn:
+            conn.execute("PRAGMA busy_timeout = 5000;")
             conn.execute("BEGIN IMMEDIATE")
             doc = json.loads(conn.execute("SELECT body FROM document WHERE id=1").fetchone()[0])
             yield doc
@@ -212,10 +212,16 @@ class ExperimentStore:
                "versions": [{"version": 0, "parent": None, "created_at": utc_now(),
                              "skills": base, "hash": digest(base), "action": "baseline"}],
                "candidates": [], "jobs": [], "audit": []}
-        with closing(sqlite3.connect(directory / "experiment.sqlite3")) as conn:
-            conn.execute("CREATE TABLE document(id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)")
-            conn.execute("INSERT INTO document VALUES(1,?)", (json.dumps(doc, ensure_ascii=False),))
-            conn.commit()
+        with closing(sqlite3.connect(directory / "experiment.sqlite3", timeout=5)) as conn:
+            def init_doc_db() -> None:
+                conn.execute("PRAGMA busy_timeout = 5000;")
+                conn.execute("PRAGMA journal_mode = WAL;")
+                conn.execute("PRAGMA synchronous = NORMAL;")
+                conn.execute("CREATE TABLE document(id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)")
+                conn.execute("INSERT INTO document VALUES(1,?)", (json.dumps(doc, ensure_ascii=False),))
+                conn.commit()
+
+            _retry_busy(init_doc_db)
         from ..artifacts import write_json
         write_json(directory / "run.json", {"kind": "skill-experiment", "run_id": identifier,
                                            "status": "experimental", "created_at": doc["created_at"]})

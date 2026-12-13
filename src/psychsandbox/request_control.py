@@ -57,8 +57,10 @@ class RequestSlots:
             self.directory.mkdir(parents=True, exist_ok=True)
             while True:
                 for index in range(self.limit):
-                    handle = (self.directory / f"{index}.lock").open("a+b")
+                    lock_path = self.directory / f"{index}.lock"
+                    handle = None
                     try:
+                        handle = lock_path.open("a+b")
                         handle.seek(0, 2)
                         if not handle.tell():
                             handle.write(b"0")
@@ -71,19 +73,22 @@ class RequestSlots:
                             import fcntl
                             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except OSError as exc:
-                        handle.close()
-                        if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                        if handle is not None:
+                            handle.close()
+                        if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK} and getattr(exc, "winerror", None) not in {5, 32, 33}:
                             raise
                         continue
                     try:
                         yield
                     finally:
-                        handle.seek(0)
-                        if os.name == "nt":
-                            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                        else:
-                            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                        handle.close()
+                        try:
+                            handle.seek(0)
+                            if os.name == "nt":
+                                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                            else:
+                                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                        finally:
+                            handle.close()
                     return
                 await asyncio.sleep(0.025)
 

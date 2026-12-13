@@ -125,9 +125,12 @@ export function useSimulationRuns() {
     let disposed = false;
     const unsubscribe = subscribeSSE('job:' + activeId, event => {
       if (disposed) return;
-      if (event.type === 'simulation_status' && event.payload?.progress) {
+      const payload = typeof event.payload === 'object' && event.payload !== null
+        ? (event.payload as { progress?: SimulationProgress })
+        : null;
+      if (event.type === 'simulation_status' && payload?.progress) {
         setLive(prev => ({ id: activeId, progress: newerProgress(
-          prev?.id === activeId ? prev.progress : null, event.payload.progress,
+          prev?.id === activeId ? prev.progress : null, payload.progress!,
         )! }));
       } else if (event.type !== 'simulation_progress') {
         void refreshJobs();

@@ -55,6 +55,48 @@ export interface SkillEvidenceItem {
   reason: string;
 }
 
+export interface SafetyEventItem {
+  level?: string;
+  categories?: string[];
+  evidence?: string[];
+  action?: string;
+  [key: string]: unknown;
+}
+
+export interface SessionPlanSummary {
+  stage?: string;
+  objectives?: string[];
+  forbidden_actions?: string[];
+  [key: string]: unknown;
+}
+
+export interface ScaleScoreSummary {
+  name: string;
+  label?: string;
+  category?: string;
+  direction?: string;
+  score: number;
+}
+
+export interface HolisticReportSummary {
+  counselor_overall: number;
+  client_overall: number;
+  summary?: string;
+  counselor_shared?: ScaleScoreSummary[];
+  counselor_specific?: ScaleScoreSummary[];
+  client_shared?: ScaleScoreSummary[];
+  client_specific?: ScaleScoreSummary[];
+  [key: string]: unknown;
+}
+
+export interface SessionMemorySnapshot {
+  known_background?: { facts?: { content?: string; topic?: string; source?: string }[] };
+  session_recaps?: { session_index: number; summary?: string }[];
+  last_homework?: { text: string; status?: string }[];
+  checklist?: { open_items?: { text: string; kind?: string }[] };
+  [key: string]: unknown;
+}
+
 export interface ProjectedTurn {
   turn_index: number;
   client_utterance?: string;
@@ -62,21 +104,21 @@ export interface ProjectedTurn {
   counselor_plan_summary?: string;
   chosen_skills?: string[];
   skill_evidence?: SkillEvidenceItem[];
-  safety_events?: any[];
+  safety_events?: SafetyEventItem[];
   context_snapshot_available?: boolean;
 }
 
 export interface ProjectedSession {
   winner_index?: number | null;
   session_index: number;
-  plan?: any;
+  plan?: SessionPlanSummary | null;
   summary?: string;
-  clinical_summary?: any;
-  counselor_review?: any;
-  longitudinal_report?: any;
-  safety_verdict?: any;
+  clinical_summary?: Record<string, unknown> | null;
+  counselor_review?: Record<string, unknown> | null;
+  longitudinal_report?: Record<string, unknown> | null;
+  safety_verdict?: Record<string, unknown> | null;
   turns: ProjectedTurn[];
-  memory_snapshot?: any;
+  memory_snapshot?: SessionMemorySnapshot | null;
   end_reason?: string;
 }
 
@@ -91,9 +133,9 @@ export interface RunDetail {
   completed_at: string | null;
   sessions: ProjectedSession[];
   requested_sessions?: number | null;
-  holistic_report?: any;
-  rft_batches?: any[];
-  config: Record<string, any>;
+  holistic_report?: HolisticReportSummary | null;
+  rft_batches?: Record<string, unknown>[];
+  config: Record<string, unknown>;
 }
 
 export interface SuggestedSkill {
@@ -295,4 +337,17 @@ export interface SkillTree {
     stage: string;
     data: { name: string; description: string };
   }>;
+}
+
+export interface SkillRelease {
+  release_id: string;
+  therapy: string;
+  name: string;
+  description: string;
+  tree_hash: string;
+  parent_release_id: string | null;
+  overlay_skills: Record<string, unknown>;
+  created_by: string;
+  created_at: string;
+  is_active: boolean;
 }

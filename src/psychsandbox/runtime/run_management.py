@@ -11,7 +11,7 @@ import stat
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
-from ..artifacts import exclusive_run_dir, find_run_dir, write_json
+from ..artifacts import exclusive_run_dir, find_run_dir, windows_long_path, write_json
 from ..domain import utc_now
 
 
@@ -77,9 +77,9 @@ def available_run_dir(base: Path, run_id: str):
 
 class RunManager:
     def __init__(self, database: Path, artifacts: Path, *, workbench_database: Path | None = None):
-        self.database = Path(database).absolute()
-        self.artifacts = Path(artifacts).absolute()
-        self.workbench_database = Path(workbench_database).absolute() if workbench_database else None
+        self.database = Path(database).resolve()
+        self.artifacts = Path(artifacts).resolve()
+        self.workbench_database = Path(workbench_database).resolve() if workbench_database else None
         _check_links(self.database)
         _check_links(self.artifacts)
 
@@ -162,7 +162,8 @@ class RunManager:
             raise ValueError("Invalid deletion journal")
         if journal and (
             journal.get("run_id") != run_id
-            or journal.get("database") != str(self.database)
+            or not isinstance(journal.get("database"), str)
+            or os.path.normcase(str(Path(journal["database"]).resolve())) != os.path.normcase(str(self.database))
             or (directory and journal.get("directory") != directory.name)
         ):
             raise ValueError("Deletion journal does not match this run/database")
@@ -195,7 +196,7 @@ class RunManager:
             "records": counts, "deletion_status": journal.get("status") if journal else None,
             "workbench_records": workbench_records,
             "workbench_job_running": bool(job and job["status"] == "running"),
-            "found": bool(directory or any(counts.values()) or job or journal),
+            "found": bool(directory or any(counts.values()) or any(workbench_records.values()) or job or journal),
         }
 
     def list_runs(self) -> list[dict]:
@@ -215,7 +216,21 @@ class RunManager:
         _check_links(deletion_root)
         for path in deletion_root.glob("*/deletion.json"):
             ids.add(path.parent.name)
-        return [self.preview_delete(run_id) for run_id in sorted(ids) if _RUN_ID.fullmatch(run_id)]
+        items = []
+        for run_id in sorted(ids):
+            if not _RUN_ID.fullmatch(run_id):
+                continue
+            try:
+                items.append(self.preview_delete(run_id))
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                items.append({
+                    "run_id": run_id, "case_id": None, "status": "corrupted",
+                    "database": str(self.database), "directory": None,
+                    "records": {}, "deletion_status": None,
+                    "workbench_records": {}, "workbench_job_running": False,
+                    "found": False, "error": str(exc),
+                })
+        return items
 
     def delete(self, run_id: str) -> dict:
         """Caller has explicitly confirmed this run; completed deletions are idempotent."""
@@ -266,7 +281,7 @@ class RunManager:
                                 db.execute("UPDATE experiment_runs SET status='deleting' WHERE run_id=?", (run_id,))
                 if directory:
                     self._validate_directory(directory, run_id)
-                    shutil.rmtree(directory)
+                    shutil.rmtree(windows_long_path(directory))
                 self._delete_records(run_id)
                 remaining = self.preview_delete(run_id)
                 if (remaining["directory"] or any(remaining["records"].values())

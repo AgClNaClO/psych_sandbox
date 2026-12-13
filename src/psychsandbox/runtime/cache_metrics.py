@@ -72,6 +72,8 @@ def cache_report(directory: Path) -> dict:
             raise ValueError("Metrics path escapes the run directory")
         with path.open("rb") as stream:
             for line in stream:
+                if not line.strip():
+                    continue
                 try:
                     row = json.loads(line)
                 except (ValueError, UnicodeError):
